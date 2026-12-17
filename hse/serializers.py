@@ -1,0 +1,237 @@
+import base64
+import uuid
+
+from django.core.files.base import ContentFile
+from django.db import transaction
+from rest_framework import serializers
+
+from .models import (
+    GAS_LIMITS, Activity, Company, JournalEntry, JournalPhoto, Notification, Permit,
+    PermitEvent, PermitPhoto, RiskRow, Site, risk_level,
+)
+from .services import initial_status, on_submitted
+
+MAX_PHOTOS = 8
+
+
+def decode_image(data_url):
+    """Accepte « data:image/jpeg;base64,... » (photos compressées côté client)."""
+    try:
+        header, b64 = data_url.split(";base64,")
+        ext = header.split("/")[-1].replace("jpeg", "jpg")
+        if ext not in ("jpg", "png", "webp"):
+            raise ValueError
+        return ContentFile(base64.b64decode(b64), name=f"{uuid.uuid4().hex[:12]}.{ext}")
+    except Exception as exc:  # noqa: BLE001
+        raise serializers.ValidationError("Photo invalide.") from exc
+
+
+class SiteSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Site
+        fields = ["id", "name", "location", "active"]
+
+
+class CompanySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Company
+        fields = ["id", "name", "active"]
+
+
+class ActivitySerializer(serializers.ModelSerializer):
+    circuit_label = serializers.CharField(source="get_circuit_display", read_only=True)
+
+    class Meta:
+        model = Activity
+        fields = [
+            "id", "name", "icon", "circuit", "circuit_label", "materials", "ppe", "checks",
+            "risk_template", "requires_gas", "extra_fields", "active", "order",
+        ]
+
+
+class RiskRowSerializer(serializers.ModelSerializer):
+    level = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = RiskRow
+        fields = ["id", "danger", "risque", "g", "p", "mesures", "level"]
+
+    def validate(self, attrs):
+        for k in ("g", "p"):
+            if not 1 <= attrs[k] <= 4:
+                raise serializers.ValidationError({k: "Entre 1 et 4."})
+        return attrs
+
+
+class EventSerializer(serializers.ModelSerializer):
+    actor_name = serializers.CharField(source="actor.display_name", default="", read_only=True)
+    action_label = serializers.CharField(source="get_action_display", read_only=True)
+
+    class Meta:
+        model = PermitEvent
+        fields = ["id", "action", "action_label", "comment", "actor_name", "created_at"]
+
+
+class PhotoSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PermitPhoto
+        fields = ["id", "image"]
+
+
+class PermitListSerializer(serializers.ModelSerializer):
+    activity_name = serializers.CharField(source="activity.name", read_only=True)
+    activity_icon = serializers.CharField(source="activity.icon", read_only=True)
+    site_name = serializers.CharField(source="site.name", read_only=True)
+    supervisor_name = serializers.CharField(source="supervisor.display_name", read_only=True)
+    company_name = serializers.CharField(source="company.name", default="", read_only=True)
+    status_label = serializers.CharField(source="get_status_display", read_only=True)
+    alerts = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Permit
+        fields = [
+            "id", "number", "activity", "activity_name", "activity_icon", "site", "site_name", "location",
+            "supervisor", "supervisor_name", "company_name", "headcount", "materials",
+            "start_at", "end_at", "status", "status_label", "risk_level", "created_at", "alerts",
+        ]
+
+    def get_alerts(self, obj):
+        return {"failed_checks": len(obj.failed_checks), "gas": obj.gas_alerts}
+
+
+class PermitSerializer(PermitListSerializer):
+    risks = RiskRowSerializer(many=True)
+    photos = PhotoSerializer(many=True, read_only=True)
+    events = EventSerializer(many=True, read_only=True)
+    new_photos = serializers.ListField(child=serializers.CharField(), write_only=True, required=False)
+    remove_photos = serializers.ListField(child=serializers.IntegerField(), write_only=True, required=False)
+    failed_checks = serializers.ListField(read_only=True)
+    gas_limits = serializers.SerializerMethodField()
+
+    class Meta(PermitListSerializer.Meta):
+        fields = PermitListSerializer.Meta.fields + [
+            "works_manager", "company", "description", "extra_data", "checks", "gas", "ppe",
+            "observations", "commitment", "client_uuid", "risks", "photos", "events",
+            "new_photos", "remove_photos", "failed_checks", "gas_limits", "decided_at", "closed_at",
+        ]
+        read_only_fields = ["supervisor", "status", "risk_level"]
+        # L'unicité est gérée dans create() : un renvoi renvoie le permis existant
+        extra_kwargs = {"client_uuid": {"validators": []}}
+
+    def get_gas_limits(self, obj):
+        return GAS_LIMITS
+
+    def validate(self, attrs):
+        start, end = attrs.get("start_at"), attrs.get("end_at")
+        if start and end and end <= start:
+            raise serializers.ValidationError({"end_at": "La fin doit être après le début."})
+        if self.instance is None and not attrs.get("commitment"):
+            raise serializers.ValidationError({"commitment": "L'engagement doit être coché."})
+        if "risks" in attrs and not attrs["risks"]:
+            raise serializers.ValidationError({"risks": "Au moins un danger est requis."})
+        checks = attrs.get("checks") or []
+        if any(c.get("answer") not in ("OUI", "NON", "NA") for c in checks):
+            raise serializers.ValidationError({"checks": "Répondez à chaque contrôle."})
+        nb = len(attrs.get("new_photos") or []) + (self.instance.photos.count() if self.instance else 0)
+        if nb > MAX_PHOTOS:
+            raise serializers.ValidationError({"new_photos": f"{MAX_PHOTOS} photos au maximum."})
+        return attrs
+
+    def _save_children(self, permit, risks, new_photos, remove_photos):
+        if risks is not None:
+            permit.risks.all().delete()
+            RiskRow.objects.bulk_create([RiskRow(permit=permit, **r) for r in risks])
+            permit.compute_risk_level()
+        if remove_photos:
+            for ph in permit.photos.filter(id__in=remove_photos):
+                ph.image.delete(save=False)
+                ph.delete()
+        for data_url in new_photos or []:
+            PermitPhoto.objects.create(permit=permit, image=decode_image(data_url))
+
+    @transaction.atomic
+    def create(self, validated_data):
+        # Idempotence pour la file d'envoi hors ligne
+        cu = validated_data.get("client_uuid")
+        if cu and (existing := Permit.objects.filter(client_uuid=cu).first()):
+            return existing
+        risks = validated_data.pop("risks")
+        new_photos = validated_data.pop("new_photos", [])
+        validated_data.pop("remove_photos", None)
+        permit = Permit(**validated_data, supervisor=self.context["request"].user)
+        permit.status = initial_status(permit)
+        permit.save()
+        self._save_children(permit, risks, new_photos, None)
+        permit.save()
+        on_submitted(permit)
+        return permit
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        risks = validated_data.pop("risks", None)
+        new_photos = validated_data.pop("new_photos", [])
+        remove_photos = validated_data.pop("remove_photos", [])
+        validated_data.pop("client_uuid", None)
+        for k, v in validated_data.items():
+            setattr(instance, k, v)
+        previous = instance.status
+        S = Permit.Status
+        if previous == S.A_CORRIGER:
+            # Correction demandée : renvoi dans le circuit normal
+            instance.status = initial_status(instance)
+        elif previous == S.VALIDE:
+            # Un permis validé puis modifié doit être revalidé avant de reprendre les travaux
+            instance.status = S.EN_ATTENTE
+        instance.save()
+        self._save_children(instance, risks, new_photos, remove_photos)
+        instance.save()
+        if previous == S.A_CORRIGER:
+            on_submitted(instance, resubmitted=True)
+        else:
+            note = "Permis validé modifié : nouvelle validation requise." if previous == S.VALIDE else ""
+            on_submitted(instance, event=PermitEvent.Action.MODIFIE, comment=note)
+        return instance
+
+
+class ActionSerializer(serializers.Serializer):
+    action = serializers.CharField()
+    comment = serializers.CharField(required=False, allow_blank=True, default="")
+
+
+class JournalEntrySerializer(serializers.ModelSerializer):
+    kind_label = serializers.CharField(source="get_kind_display", read_only=True)
+    author_name = serializers.CharField(source="author.display_name", read_only=True)
+    site_name = serializers.CharField(source="site.name", read_only=True)
+    treated_by_name = serializers.CharField(source="treated_by.display_name", default="", read_only=True)
+    photos = serializers.SerializerMethodField()
+    new_photos = serializers.ListField(child=serializers.CharField(), write_only=True, required=False)
+
+    class Meta:
+        model = JournalEntry
+        fields = [
+            "id", "kind", "kind_label", "author", "author_name", "site", "site_name", "occurred_at",
+            "title", "description", "data", "treated", "treated_by_name", "treated_at",
+            "treated_comment", "photos", "new_photos", "created_at",
+        ]
+        read_only_fields = ["author", "treated", "treated_at", "treated_comment"]
+
+    def get_photos(self, obj):
+        req = self.context.get("request")
+        return [req.build_absolute_uri(p.image.url) if req else p.image.url for p in obj.photos.all()]
+
+    @transaction.atomic
+    def create(self, validated_data):
+        photos = validated_data.pop("new_photos", [])[:MAX_PHOTOS]
+        entry = JournalEntry.objects.create(**validated_data, author=self.context["request"].user)
+        for d in photos:
+            JournalPhoto.objects.create(entry=entry, image=decode_image(d))
+        return entry
+
+
+class NotificationSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Notification
+        fields = ["id", "title", "body", "link", "level", "read", "created_at"]
+
+
+__all__ = ["risk_level"]
