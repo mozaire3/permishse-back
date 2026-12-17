@@ -172,7 +172,8 @@ def build_permit_pdf(permit):
         cells = []
         for ph in photos:
             try:
-                img = Image(ph.image.path)
+                with ph.image.open("rb") as fh:
+                    img = Image(BytesIO(fh.read()))
                 ratio = img.imageHeight / float(img.imageWidth)
                 w = W / 4 - 6
                 img.drawWidth, img.drawHeight = w, min(w * ratio, w)
