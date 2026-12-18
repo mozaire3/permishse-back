@@ -6,6 +6,6 @@ from .models import User
 
 @admin.register(User)
 class UserAdmin(BaseUserAdmin):
-    fieldsets = BaseUserAdmin.fieldsets + (("HSE", {"fields": ("role", "phone", "sites", "last_seen")}),)
-    list_display = ("username", "first_name", "last_name", "role", "is_active", "last_seen")
-    list_filter = ("role", "is_active")
+    fieldsets = BaseUserAdmin.fieldsets + (("HSE", {"fields": ("organization", "role", "phone", "last_seen")}),)
+    list_display = ("username", "first_name", "last_name", "organization", "role", "is_active", "last_seen")
+    list_filter = ("organization", "role", "is_active")

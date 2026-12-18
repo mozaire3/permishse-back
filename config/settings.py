@@ -22,7 +22,12 @@ if ON_VERCEL:
         env(k) for k in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL") if env(k)
     ]
 
-INSTALLED_APPS = [
+# --- Multi-entreprise : un schéma PostgreSQL par entreprise (django-tenants) ---
+# Applications communes (schéma « public ») : comptes, entreprises, admin plateforme.
+SHARED_APPS = [
+    "django_tenants",
+    "tenants",
+    "accounts",
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
@@ -32,11 +37,16 @@ INSTALLED_APPS = [
     "rest_framework",
     "django_filters",
     "corsheaders",
-    "accounts",
-    "hse",
 ]
+# Applications propres à chaque entreprise (un schéma chacune) : permis, main courante…
+TENANT_APPS = ["hse"]
+INSTALLED_APPS = SHARED_APPS + [a for a in TENANT_APPS if a not in SHARED_APPS]
+TENANT_MODEL = "tenants.Organization"
+TENANT_DOMAIN_MODEL = "tenants.Domain"
+DATABASE_ROUTERS = ["django_tenants.routers.TenantSyncRouter"]
 
 MIDDLEWARE = [
+    "tenants.middleware.TenantFromTokenMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
@@ -67,31 +77,17 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "config.wsgi.application"
 
-# Base de données, par ordre de priorité :
-#   DATABASE_URL / POSTGRES_URL (Neon, Vercel Postgres, Supabase…) → POSTGRES_DB → SQLite (dev)
-DATABASE_URL = env("DATABASE_URL") or env("POSTGRES_URL")
-if DATABASE_URL:
-    import dj_database_url
+# Base de données : PostgreSQL obligatoire (schémas par entreprise).
+#   DATABASE_URL / POSTGRES_URL (Neon, Vercel Postgres, Supabase…)
+#   En local, par défaut : conteneur Docker « electropermit-db » (voir README).
+import dj_database_url  # noqa: E402
 
-    DATABASES = {"default": dj_database_url.parse(DATABASE_URL, conn_max_age=0, ssl_require=not DEBUG)}
-elif env("POSTGRES_DB"):
-    DATABASES = {
-        "default": {
-            "ENGINE": "django.db.backends.postgresql",
-            "NAME": env("POSTGRES_DB"),
-            "USER": env("POSTGRES_USER", "postgres"),
-            "PASSWORD": env("POSTGRES_PASSWORD", ""),
-            "HOST": env("POSTGRES_HOST", "localhost"),
-            "PORT": env("POSTGRES_PORT", "5432"),
-        }
-    }
-else:
-    DATABASES = {
-        "default": {
-            "ENGINE": "django.db.backends.sqlite3",
-            "NAME": BASE_DIR / "db.sqlite3",
-        }
-    }
+DATABASE_URL = env("DATABASE_URL") or env("POSTGRES_URL") or (
+    "postgres://electropermit:electropermit@127.0.0.1:55470/electropermit")
+DATABASES = {
+    "default": dj_database_url.parse(
+        DATABASE_URL, engine="django_tenants.postgresql_backend", conn_max_age=0, ssl_require=not DEBUG)
+}
 
 AUTH_USER_MODEL = "accounts.User"
 

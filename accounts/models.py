@@ -11,8 +11,10 @@ class User(AbstractUser):
     role = models.CharField(max_length=20, choices=Role.choices, default=Role.SUPERVISEUR)
     phone = models.CharField("Téléphone", max_length=30, blank=True)
     last_seen = models.DateTimeField(null=True, blank=True)
-    # Chantiers auxquels le superviseur est affecté (vide = tous)
-    sites = models.ManyToManyField("hse.Site", blank=True, related_name="users")
+    # Entreprise cliente (schéma PostgreSQL). Vide pour les administrateurs de la plateforme.
+    organization = models.ForeignKey(
+        "tenants.Organization", null=True, blank=True, on_delete=models.CASCADE, related_name="users"
+    )
 
     @property
     def is_responsable(self):

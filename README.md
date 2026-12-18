@@ -6,12 +6,16 @@ Réécriture de la version artifact en application complète : API Django REST e
 ## Démarrage rapide
 
 ```bash
+# 0. PostgreSQL local (obligatoire : un schéma par entreprise)
+docker run -d --name electropermit-db -p 127.0.0.1:55470:5432 \
+  -e POSTGRES_USER=electropermit -e POSTGRES_PASSWORD=electropermit -e POSTGRES_DB=electropermit postgres:17-alpine
+
 # 1. Backend (API sur le port 8000)
 cd backend
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-python manage.py migrate
-python manage.py seed            # 9 activités, chantiers, entreprises, comptes de démo
+python manage.py migrate_schemas   # schéma commun + schéma de chaque entreprise
+python manage.py seed              # entreprise « démo » : activités, chantiers, comptes
 python manage.py runserver
 
 # 2. Frontend (http://localhost:5173)
@@ -25,13 +29,40 @@ Si le port 8000 est déjà pris : `python manage.py runserver 8765` puis `API_TA
 Comptes de démo (mot de passe `demo12345`) : `responsable`, `superviseur`, `superviseur2`.
 Pour la production : `python manage.py seed --no-demo`, puis `python manage.py createsuperuser`.
 
-Tests : `cd backend && python manage.py test hse`
+Tests : `cd backend && python manage.py test hse` (PostgreSQL requis)
+
+## Multi-entreprise (multi-tenant)
+
+Chaque entreprise cliente a **son propre schéma PostgreSQL** ([django-tenants](https://django-tenants.readthedocs.io)) :
+
+| Schéma | Contenu |
+|---|---|
+| `public` | entreprises (`tenants.Organization`), comptes utilisateurs, admin de la plateforme |
+| `t_<entreprise>_<id>` | chantiers, activités, permis, photos, main courante, notifications de l'entreprise |
+
+- **Identification par le compte** : une seule adresse pour tout le monde. À chaque requête, le middleware
+  `tenants.middleware.TenantFromTokenMiddleware` lit le jeton JWT, retrouve l'entreprise de l'utilisateur et
+  bascule la connexion sur son schéma. Un compte sans entreprise active reçoit une erreur 403.
+- **Inscription libre** : `POST /api/auth/signup/` (page `/inscription` du frontend) crée l'entreprise, son schéma
+  (migré automatiquement), charge les activités types, puis crée le premier **responsable HSE**. Limité à 10 essais/heure par IP.
+- Le responsable crée ensuite ses superviseurs depuis *Administration* ; ils sont rattachés à son entreprise.
+- Les fichiers sont rangés par schéma (`<schéma>/permits/…`).
+- Désactiver une entreprise : admin Django (`/admin/`, compte `createsuperuser`) → Entreprises → décocher *Active*.
+- Après chaque nouvelle migration : `python manage.py migrate_schemas` (migre tous les schémas).
+
+## Déploiement sur Vercel
+
+1. Base PostgreSQL : Vercel → Storage → **Neon** (ajoute `DATABASE_URL`).
+2. Variables du projet backend : `DJANGO_SECRET_KEY`, `CORS_ALLOWED_ORIGINS` (URL du frontend),
+   et pour les photos un bucket S3 compatible (`S3_*`, voir `.env.example`) — le disque de Vercel est éphémère.
+3. Depuis votre poste, avec la `DATABASE_URL` de Neon : `python manage.py migrate_schemas` puis, si besoin, `python manage.py seed`.
+4. Frontend : `VITE_API_URL=https://<backend>.vercel.app/api`. Landing : `NEXT_PUBLIC_APP_URL=https://<frontend>.vercel.app`.
 
 ## Architecture
 
 ```
 backend/
-  config/            réglages (SQLite par défaut, PostgreSQL via POSTGRES_DB), urls
+  config/            réglages (PostgreSQL via DATABASE_URL, schémas par entreprise), urls
   accounts/          utilisateur personnalisé (rôle, téléphone, chantiers), JWT, gestion des comptes
   hse/
     models.py        Site, Company, Activity, Permit, RiskRow, PermitPhoto, PermitEvent,
@@ -86,7 +117,7 @@ Le serveur applique chaque transition et chaque rôle (`hse/services.py`) : l'in
 | Pas d'export | Export CSV du registre (ouvrable dans Excel), impression / PDF de chaque permis |
 | Formulaire long d'un seul tenant | Formulaire en 5 étapes, barre d'action collée en bas sur mobile |
 | Envoi hors ligne si la page reste ouverte | File conservée sur l'appareil (même après fermeture), renvoi sans doublon |
-| Base partagée de la page | PostgreSQL / SQLite, historique horodaté de chaque action |
+| Base partagée de la page | PostgreSQL, un schéma isolé par entreprise, historique horodaté |
 | — | Numérotation automatique `PT-2026-0001`, tendance sur 14 jours, alertes (contrôles « Non », gaz, risque critique) dans les notifications |
 
 ## Propositions d'amélioration

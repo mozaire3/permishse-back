@@ -1,7 +1,6 @@
 """Règles métier : transitions de statut et notifications."""
 from django.contrib.auth import get_user_model
-from django.db import transaction
-from django.db.models import Q
+from django.db import connection, transaction
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
@@ -34,9 +33,13 @@ LEVEL = {
 }
 
 
+def tenant_users():
+    """Comptes de l'entreprise dont le schéma est actif."""
+    return get_user_model().objects.filter(organization__schema_name=connection.schema_name, is_active=True)
+
+
 def responsables():
-    User = get_user_model()
-    return User.objects.filter(Q(role=User.Role.RESPONSABLE) | Q(is_superuser=True), is_active=True)
+    return tenant_users().filter(role=get_user_model().Role.RESPONSABLE)
 
 
 def notify(users, title, body="", link="", level="info"):

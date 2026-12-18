@@ -3,6 +3,8 @@ import json
 from django.core.management import call_command
 from django.test import TestCase, override_settings
 
+from django_tenants.utils import schema_context
+
 from hse.models import Activity
 
 PNG = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAh"
@@ -14,6 +16,11 @@ class PermitWorkflowTests(TestCase):
     @classmethod
     def setUpTestData(cls):
         call_command("seed", verbosity=0)
+
+    @staticmethod
+    def activity(name):
+        with schema_context("demo"):
+            return Activity.objects.get(name=name)
 
     def login(self, username):
         r = self.client.post("/api/auth/login/", {"username": username, "password": "demo12345"},
@@ -35,7 +42,7 @@ class PermitWorkflowTests(TestCase):
 
     def test_full_cycle_and_rights(self):
         sup, resp = self.login("superviseur"), self.login("responsable")
-        act = Activity.objects.get(name="Consignation électrique")
+        act = self.activity("Consignation électrique")
         r = self.make_permit(sup, act)
         self.assertEqual(r.status_code, 201)
         pid = r.json()["id"]
@@ -56,7 +63,7 @@ class PermitWorkflowTests(TestCase):
 
     def test_information_circuit_and_isolation(self):
         sup, sup2 = self.login("superviseur"), self.login("superviseur2")
-        act = Activity.objects.get(name="Travail à froid")
+        act = self.activity("Travail à froid")
         pid = self.make_permit(sup, act).json()["id"]
         self.assertEqual(self.client.get(f"/api/permits/{pid}/", **sup).json()["status"], "TRANSMIS")
         # Un superviseur ne voit pas les permis d'un collègue
@@ -65,7 +72,7 @@ class PermitWorkflowTests(TestCase):
 
     def test_offline_resend_is_idempotent(self):
         sup = self.login("superviseur")
-        act = Activity.objects.get(name="Travail à froid")
+        act = self.activity("Travail à froid")
         body_uuid = "5b3c1d7e-1111-4222-8333-944455556666"
         ids = set()
         for _ in range(2):
@@ -78,7 +85,7 @@ class PermitWorkflowTests(TestCase):
 
     def test_edit_in_progress_requires_revalidation(self):
         sup, resp = self.login("superviseur"), self.login("responsable")
-        act = Activity.objects.get(name="Consignation électrique")
+        act = self.activity("Consignation électrique")
         pid = self.make_permit(sup, act).json()["id"]
         self.post(f"/api/permits/{pid}/act/", {"action": "validate"}, resp)
         patch = lambda auth, data: self.client.patch(f"/api/permits/{pid}/", json.dumps(data),
@@ -100,10 +107,44 @@ class PermitWorkflowTests(TestCase):
 class PermitPdfTests(PermitWorkflowTests):
     def test_pdf_download(self):
         sup = self.login("superviseur")
-        pid = self.make_permit(sup, Activity.objects.get(name="Espace confiné")).json()["id"]
+        pid = self.make_permit(sup, self.activity("Espace confiné")).json()["id"]
         r = self.client.get(f"/api/permits/{pid}/pdf/", **sup)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r["Content-Type"], "application/pdf")
         self.assertTrue(r.content.startswith(b"%PDF"))
         # Un autre superviseur ne peut pas télécharger la fiche
         self.assertEqual(self.client.get(f"/api/permits/{pid}/pdf/", **self.login("superviseur2")).status_code, 404)
+
+
+class MultiTenantTests(PermitWorkflowTests):
+    def test_signup_creates_isolated_company(self):
+        sup = self.login("superviseur")
+        self.make_permit(sup, self.activity("Travail à froid"))
+
+        r = self.client.post("/api/auth/signup/", json.dumps({
+            "organization": "Sogea Bénin", "first_name": "Ana", "last_name": "Dossou",
+            "email": "Ana@Sogea.bj", "password": "motdepasse123"}), content_type="application/json")
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(r.json()["user"]["organization_name"], "Sogea Bénin")
+        self.assertTrue(r.json()["user"]["is_responsable"])
+        other = {"HTTP_AUTHORIZATION": "Bearer " + r.json()["access"]}
+
+        # Nouvelle entreprise : activités types chargées, aucun permis ni compte d'une autre entreprise
+        self.assertGreater(len(self.client.get("/api/activities/", **other).json()), 0)
+        self.assertEqual(self.client.get("/api/permits/", **other).json()["count"], 0)
+        users = [u["username"] for u in self.client.get("/api/auth/users/", **other).json()]
+        self.assertEqual(users, ["ana@sogea.bj"])
+        # Et la démo ne voit pas le nouveau compte
+        demo_users = [u["username"] for u in self.client.get("/api/auth/users/", **self.login("responsable")).json()]
+        self.assertNotIn("ana@sogea.bj", demo_users)
+        # Connexion avec l'e-mail, adresse déjà prise refusée
+        self.login_as("ana@sogea.bj", "motdepasse123")
+        r = self.client.post("/api/auth/signup/", json.dumps({
+            "organization": "X", "first_name": "A", "last_name": "B", "email": "ana@sogea.bj",
+            "password": "motdepasse123"}), content_type="application/json")
+        self.assertEqual(r.status_code, 400)
+
+    def login_as(self, username, password):
+        r = self.client.post("/api/auth/login/", {"username": username, "password": password},
+                             content_type="application/json")
+        self.assertEqual(r.status_code, 200, r.content)

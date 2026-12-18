@@ -1,5 +1,5 @@
 from django.conf import settings
-from django.db import models
+from django.db import connection, models
 from django.utils import timezone
 
 
@@ -175,7 +175,7 @@ class RiskRow(models.Model):
 
 
 def permit_photo_path(instance, filename):
-    return f"permits/{instance.permit_id}/{filename}"
+    return f"{connection.schema_name}/permits/{instance.permit_id}/{filename}"
 
 
 class PermitPhoto(models.Model):
@@ -247,7 +247,7 @@ class JournalEntry(models.Model):
 
 
 def journal_photo_path(instance, filename):
-    return f"journal/{instance.entry_id}/{filename}"
+    return f"{connection.schema_name}/journal/{instance.entry_id}/{filename}"
 
 
 class JournalPhoto(models.Model):

@@ -9,3 +9,4 @@ dj-database-url==3.1.2
 whitenoise==6.12.0
 psycopg[binary]==3.3.10
 django-storages[s3]==1.14.6
+django-tenants==4.1.3

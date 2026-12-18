@@ -1,7 +1,6 @@
 import csv
 from datetime import timedelta
 
-from django.contrib.auth import get_user_model
 from django.db.models import Count, Q, Sum
 from django.http import HttpResponse
 from django.utils import timezone
@@ -20,7 +19,7 @@ from .serializers import (
     ActionSerializer, ActivitySerializer, CompanySerializer, JournalEntrySerializer,
     NotificationSerializer, PermitListSerializer, PermitSerializer, SiteSerializer,
 )
-from .services import apply_action, notify, responsables
+from .services import apply_action, notify, responsables, tenant_users
 
 
 class TouchMixin:
@@ -199,13 +198,12 @@ def reference(request):
 def dashboard(request):
     now = timezone.now()
     today = timezone.localdate()
-    User = get_user_model()
     permits = Permit.objects.select_related("activity", "site", "supervisor")
     f = PermitFilter(request.query_params, queryset=permits)
     filtered = f.qs if f.is_valid() else permits
 
     active = filtered.filter(status__in=Permit.ACTIVE_STATUSES, start_at__lte=now + timedelta(hours=1))
-    online = User.objects.filter(last_seen__gte=now - timedelta(minutes=5), is_active=True)
+    online = tenant_users().filter(last_seen__gte=now - timedelta(minutes=5))
 
     kpis = {
         "online": online.count(),
