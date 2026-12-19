@@ -293,3 +293,81 @@ class Notification(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+
+
+# ---------------------------------------------------------------------------
+# Procédures : rédigées par le responsable HSE, visées par la mission de contrôle
+# ---------------------------------------------------------------------------
+class Procedure(models.Model):
+    class Status(models.TextChoices):
+        EN_ATTENTE = "EN_ATTENTE", "En attente de la mission de contrôle"
+        A_CORRIGER = "A_CORRIGER", "Correction demandée"
+        VALIDEE = "VALIDEE", "Validée"
+        REFUSEE = "REFUSEE", "Refusée"
+
+    number = models.CharField(max_length=20, unique=True, editable=False)
+    title = models.CharField("Titre", max_length=200)
+    body = models.TextField("Contenu")
+    chantier = models.ForeignKey(Site, on_delete=models.SET_NULL, null=True, blank=True, related_name="procedures")
+    author = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="procedures")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.EN_ATTENTE)
+    decided_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    EDITABLE_STATUSES = [Status.EN_ATTENTE, Status.A_CORRIGER]
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.number} — {self.title}"
+
+    def save(self, *args, **kwargs):
+        if not self.number:
+            year = timezone.now().year
+            last = Procedure.objects.filter(number__startswith=f"PR-{year}-").order_by("-number").first()
+            seq = int(last.number.split("-")[-1]) + 1 if last else 1
+            self.number = f"PR-{year}-{seq:04d}"
+        super().save(*args, **kwargs)
+
+
+def procedure_file_path(instance, filename):
+    return f"{connection.schema_name}/procedures/{instance.procedure_id}/{filename}"
+
+
+class ProcedureAttachment(models.Model):
+    class Kind(models.TextChoices):
+        PHOTO = "PHOTO", "Photo"
+        VIDEO = "VIDEO", "Vidéo"
+
+    procedure = models.ForeignKey(Procedure, on_delete=models.CASCADE, related_name="attachments")
+    file = models.FileField(upload_to=procedure_file_path)
+    kind = models.CharField(max_length=10, choices=Kind.choices)
+    name = models.CharField(max_length=200, blank=True)
+    size = models.PositiveBigIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at"]
+
+
+class ProcedureEvent(models.Model):
+    class Action(models.TextChoices):
+        SOUMISE = "SOUMISE", "Envoyée à la mission de contrôle"
+        RESOUMISE = "RESOUMISE", "Renvoyée après correction"
+        MODIFIEE = "MODIFIEE", "Modifiée"
+        VALIDEE = "VALIDEE", "Validée"
+        CORRECTION = "CORRECTION", "Correction demandée"
+        REFUSEE = "REFUSEE", "Refusée"
+        MESSAGE = "MESSAGE", "Message"
+
+    procedure = models.ForeignKey(Procedure, on_delete=models.CASCADE, related_name="events")
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
+    action = models.CharField(max_length=20, choices=Action.choices)
+    comment = models.TextField(blank=True)
+    reply_to = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True, related_name="replies")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at"]

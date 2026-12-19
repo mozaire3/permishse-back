@@ -247,3 +247,50 @@ class PermitMessageTests(PermitWorkflowTests):
         self.assertTrue(any("message de" in n["title"] for n in notes))
         # Un autre superviseur ne peut pas écrire sur ce permis
         self.assertEqual(self.post(url, {"action": "message", "comment": "x"}, self.login("superviseur2")).status_code, 404)
+
+
+@override_settings(MEDIA_ROOT="/tmp/electropermit-test-media")
+class ProcedureTests(PermitWorkflowTests):
+    def patch_multipart(self, url, data, auth):
+        from django.test.client import BOUNDARY, MULTIPART_CONTENT, encode_multipart
+        return self.client.patch(url, encode_multipart(BOUNDARY, data), content_type=MULTIPART_CONTENT, **auth)
+
+    def test_procedure_circuit(self):
+        import base64
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        resp, ctrl, sup = self.login("responsable"), self.login("controle"), self.login("superviseur")
+        png = SimpleUploadedFile("balisage.png", base64.b64decode(PNG.split(",")[1]), content_type="image/png")
+        video = SimpleUploadedFile("levage.mp4", b"\x00\x00\x00\x18ftypmp42", content_type="video/mp4")
+        r = self.client.post("/api/procedures/", {"title": "Levage du transformateur", "body": "1. Baliser\n2. Lever",
+                                                  "files": [png, video]}, **resp)
+        self.assertEqual(r.status_code, 201, r.content)
+        proc = r.json()
+        self.assertEqual(proc["status"], "EN_ATTENTE")
+        self.assertEqual(sorted(a["kind"] for a in proc["attachments"]), ["PHOTO", "VIDEO"])
+        pid, url = proc["id"], f"/api/procedures/{proc['id']}/act/"
+
+        # Le superviseur n'y a pas accès ; la mission de contrôle ne rédige pas
+        self.assertEqual(self.client.get("/api/procedures/", **sup).status_code, 403)
+        self.assertEqual(self.client.post("/api/procedures/", {"title": "x", "body": "y"}, **ctrl).status_code, 403)
+        # Le responsable ne valide pas sa propre procédure
+        self.assertEqual(self.post(url, {"action": "validate"}, resp).status_code, 403)
+        # Fichier non accepté
+        bad = SimpleUploadedFile("notes.exe", b"MZ", content_type="application/octet-stream")
+        self.assertEqual(self.patch_multipart(f"/api/procedures/{pid}/", {"files": [bad]}, resp).status_code, 400)
+
+        # Échange puis demande de correction
+        self.assertEqual(self.post(url, {"action": "message", "comment": "Quelle grue ?"}, ctrl).status_code, 200)
+        r = self.post(url, {"action": "request_correction", "comment": "Préciser la grue"}, ctrl).json()
+        self.assertEqual(r["status"], "A_CORRIGER")
+        self.assertIn("edit", self.client.get(f"/api/procedures/{pid}/", **resp).json()["allowed_actions"])
+        r = self.patch_multipart(f"/api/procedures/{pid}/", {"body": "Grue 50 t",
+                                 "remove_files": [proc["attachments"][1]["id"]]}, resp)
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.json()["status"], "EN_ATTENTE")
+        self.assertEqual(len(r.json()["attachments"]), 1)
+        # Validation finale, plus modifiable ensuite
+        self.assertEqual(self.post(url, {"action": "validate"}, ctrl).json()["status"], "VALIDEE")
+        self.assertEqual(self.patch_multipart(f"/api/procedures/{pid}/", {"body": "x"}, resp).status_code, 400)
+        notes = self.client.get("/api/notifications/", **resp).json()
+        notes = notes["results"] if isinstance(notes, dict) else notes
+        self.assertTrue(any("validée" in n["title"] for n in notes))
