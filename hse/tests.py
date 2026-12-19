@@ -5,7 +5,7 @@ from django.test import TestCase, override_settings
 
 from django_tenants.utils import schema_context
 
-from hse.models import Activity
+from hse.models import Activity, Zone
 
 PNG = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAh"
        "KmMIQAAAABJRU5ErkJggg==")
@@ -16,6 +16,11 @@ class PermitWorkflowTests(TestCase):
     @classmethod
     def setUpTestData(cls):
         call_command("seed", verbosity=0)
+
+    @property
+    def zone(self):
+        with schema_context("demo"):
+            return Zone.objects.filter(chantier__name="Digue Est").first()
 
     @staticmethod
     def activity(name):
@@ -33,7 +38,8 @@ class PermitWorkflowTests(TestCase):
 
     def make_permit(self, auth, activity):
         body = dict(
-            activity=activity.id, site=1, location="Poste HT", works_manager="Jean", headcount=4,
+            activity=activity.id, site=self.zone.chantier_id, zone=self.zone.id, location="Poste HT",
+            gps_lat="6.351234", gps_lng="2.432100", gps_accuracy=12, works_manager="Jean", headcount=4,
             start_at="2026-12-17T08:00:00Z", end_at="2026-12-17T17:00:00Z", materials="VAT",
             description="Remplacement", ppe=["Casque"], commitment=True, risks=activity.risk_template,
             checks=[{"label": c, "answer": "OUI"} for c in activity.checks], new_photos=[PNG],
@@ -76,7 +82,7 @@ class PermitWorkflowTests(TestCase):
         body_uuid = "5b3c1d7e-1111-4222-8333-944455556666"
         ids = set()
         for _ in range(2):
-            body = dict(activity=act.id, site=1, location="A", works_manager="B", headcount=1,
+            body = dict(activity=act.id, site=self.zone.chantier_id, zone=self.zone.id, location="A", works_manager="B", headcount=1,
                         start_at="2026-12-17T08:00:00Z", end_at="2026-12-17T09:00:00Z", materials="x",
                         description="y", commitment=True, risks=act.risk_template, client_uuid=body_uuid)
             ids.add(self.post("/api/permits/", body, sup).json()["id"])
@@ -148,3 +154,25 @@ class MultiTenantTests(PermitWorkflowTests):
         r = self.client.post("/api/auth/login/", {"username": username, "password": password},
                              content_type="application/json")
         self.assertEqual(r.status_code, 200, r.content)
+
+
+class ZoneTests(PermitWorkflowTests):
+    def test_zone_required_and_must_match_chantier(self):
+        sup = self.login("superviseur")
+        act = self.activity("Travail à froid")
+        with schema_context("demo"):
+            other = Zone.objects.exclude(chantier_id=self.zone.chantier_id).first()
+        base = dict(activity=act.id, site=self.zone.chantier_id, location="A", works_manager="B", headcount=1,
+                    start_at="2026-12-17T08:00:00Z", end_at="2026-12-17T09:00:00Z", materials="x",
+                    description="y", commitment=True, risks=act.risk_template)
+        r = self.post("/api/permits/", base, sup)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("zone", r.json())
+        r = self.post("/api/permits/", {**base, "zone": other.id}, sup)
+        self.assertEqual(r.status_code, 400)
+        r = self.post("/api/permits/", {**base, "zone": self.zone.id, "gps_lat": "6.35", "gps_lng": "2.43"}, sup)
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(r.json()["zone_name"], self.zone.name)
+        self.assertEqual(r.json()["gps_lat"], "6.350000")
+        sites = self.client.get("/api/sites/", **sup).json()
+        self.assertTrue(any(z["name"] == self.zone.name for s in sites for z in s["zones"]))

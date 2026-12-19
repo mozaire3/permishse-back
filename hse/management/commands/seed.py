@@ -3,7 +3,7 @@ from django.core.management.base import BaseCommand
 from django_tenants.utils import schema_context
 
 from accounts.models import User
-from hse.models import Company, Site
+from hse.models import Company, Site, Zone
 from hse.reference import load_reference_data
 from tenants.models import Organization
 
@@ -23,9 +23,15 @@ class Command(BaseCommand):
             org.save()  # crée et migre le schéma
         with schema_context(DEMO_SCHEMA):
             load_reference_data()
-            for name, loc in [("Port de Cotonou — Quai Sud", "Cotonou"), ("Digue Est", "Cotonou"),
-                              ("Station de pompage", "Porto-Novo")]:
-                Site.objects.get_or_create(name=name, defaults={"location": loc})
+            chantiers = {
+                ("Port de Cotonou — Quai Sud", "Cotonou"): ["Quai A", "Quai B", "Poste HT n°3"],
+                ("Digue Est", "Cotonou"): ["Section nord", "Section sud"],
+                ("Station de pompage", "Porto-Novo"): ["Salle des pompes", "Bassin de rétention"],
+            }
+            for (name, loc), zones in chantiers.items():
+                site, _ = Site.objects.get_or_create(name=name, defaults={"location": loc})
+                for z in zones:
+                    Zone.objects.get_or_create(chantier=site, name=z)
             for name in ["Entreprise générale", "Sous-traitant électricité", "Location de grues"]:
                 Company.objects.get_or_create(name=name)
 

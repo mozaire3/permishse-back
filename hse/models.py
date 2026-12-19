@@ -38,6 +38,22 @@ class Site(models.Model):
         return self.name
 
 
+class Zone(models.Model):
+    """Site (zone de travail) à l'intérieur d'un chantier : un chantier peut en avoir plusieurs."""
+
+    chantier = models.ForeignKey(Site, on_delete=models.CASCADE, related_name="zones", verbose_name="Chantier")
+    name = models.CharField("Site", max_length=150)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name"]
+        verbose_name = "site"
+        constraints = [models.UniqueConstraint(fields=["chantier", "name"], name="unique_zone_par_chantier")]
+
+    def __str__(self):
+        return f"{self.chantier} — {self.name}"
+
+
 class Company(models.Model):
     name = models.CharField("Entreprise", max_length=150, unique=True)
     active = models.BooleanField(default=True)
@@ -102,6 +118,12 @@ class Permit(models.Model):
     activity = models.ForeignKey(Activity, on_delete=models.PROTECT, related_name="permits")
     supervisor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="permits")
     site = models.ForeignKey(Site, on_delete=models.PROTECT, related_name="permits")
+    zone = models.ForeignKey(Zone, on_delete=models.PROTECT, null=True, blank=True, related_name="permits",
+                             verbose_name="Site")
+    # Position GPS du superviseur au moment de la saisie (relevée automatiquement par le navigateur)
+    gps_lat = models.DecimalField("Latitude", max_digits=9, decimal_places=6, null=True, blank=True)
+    gps_lng = models.DecimalField("Longitude", max_digits=9, decimal_places=6, null=True, blank=True)
+    gps_accuracy = models.PositiveIntegerField("Précision GPS (m)", null=True, blank=True)
     location = models.CharField("Localisation précise", max_length=200)
     works_manager = models.CharField("Responsable des travaux", max_length=150)
     company = models.ForeignKey(Company, on_delete=models.SET_NULL, null=True, blank=True)

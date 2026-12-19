@@ -7,7 +7,7 @@ from rest_framework import serializers
 
 from .models import (
     GAS_LIMITS, Activity, Company, JournalEntry, JournalPhoto, Notification, Permit,
-    PermitEvent, PermitPhoto, RiskRow, Site, risk_level,
+    PermitEvent, PermitPhoto, RiskRow, Site, risk_level, Zone,
 )
 from .services import initial_status, on_submitted
 
@@ -26,10 +26,33 @@ def decode_image(data_url):
         raise serializers.ValidationError("Photo invalide.") from exc
 
 
+class ZoneSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Zone
+        fields = ["id", "chantier", "name", "active"]
+        validators = []
+
+    def validate(self, attrs):
+        chantier = attrs.get("chantier", getattr(self.instance, "chantier", None))
+        name = attrs.get("name", getattr(self.instance, "name", "")).strip()
+        dup = Zone.objects.filter(chantier=chantier, name__iexact=name)
+        if self.instance:
+            dup = dup.exclude(pk=self.instance.pk)
+        if dup.exists():
+            raise serializers.ValidationError({"name": "Ce site existe déjà sur ce chantier."})
+        attrs["name"] = name
+        return attrs
+
+
 class SiteSerializer(serializers.ModelSerializer):
+    zones = serializers.SerializerMethodField()
+
     class Meta:
         model = Site
-        fields = ["id", "name", "location", "active"]
+        fields = ["id", "name", "location", "active", "zones"]
+
+    def get_zones(self, obj):
+        return [{"id": z.id, "name": z.name, "active": z.active} for z in obj.zones.all()]
 
 
 class CompanySerializer(serializers.ModelSerializer):
@@ -82,6 +105,7 @@ class PermitListSerializer(serializers.ModelSerializer):
     activity_name = serializers.CharField(source="activity.name", read_only=True)
     activity_icon = serializers.CharField(source="activity.icon", read_only=True)
     site_name = serializers.CharField(source="site.name", read_only=True)
+    zone_name = serializers.CharField(source="zone.name", default="", read_only=True)
     supervisor_name = serializers.CharField(source="supervisor.display_name", read_only=True)
     company_name = serializers.CharField(source="company.name", default="", read_only=True)
     status_label = serializers.CharField(source="get_status_display", read_only=True)
@@ -90,8 +114,8 @@ class PermitListSerializer(serializers.ModelSerializer):
     class Meta:
         model = Permit
         fields = [
-            "id", "number", "activity", "activity_name", "activity_icon", "site", "site_name", "location",
-            "supervisor", "supervisor_name", "company_name", "headcount", "materials",
+            "id", "number", "activity", "activity_name", "activity_icon", "site", "site_name", "zone", "zone_name",
+            "location", "gps_lat", "gps_lng", "gps_accuracy", "supervisor", "supervisor_name", "company_name", "headcount", "materials",
             "start_at", "end_at", "status", "status_label", "risk_level", "created_at", "alerts",
         ]
 
@@ -125,6 +149,12 @@ class PermitSerializer(PermitListSerializer):
         start, end = attrs.get("start_at"), attrs.get("end_at")
         if start and end and end <= start:
             raise serializers.ValidationError({"end_at": "La fin doit être après le début."})
+        site = attrs.get("site", getattr(self.instance, "site", None))
+        zone = attrs["zone"] if "zone" in attrs else getattr(self.instance, "zone", None)
+        if zone and site and zone.chantier_id != site.id:
+            raise serializers.ValidationError({"zone": "Ce site n'appartient pas au chantier choisi."})
+        if site and not zone and site.zones.filter(active=True).exists():
+            raise serializers.ValidationError({"zone": "Choisissez le site du chantier."})
         if self.instance is None and not attrs.get("commitment"):
             raise serializers.ValidationError({"commitment": "L'engagement doit être coché."})
         if "risks" in attrs and not attrs["risks"]:

@@ -14,10 +14,10 @@ from accounts.middleware import touch_last_seen
 from accounts.permissions import IsContributor, IsResponsable, IsResponsableOrReadOnly
 
 from .pdf import build_permit_pdf
-from .models import COMMON_PPE, GAS_LIMITS, Activity, Company, JournalEntry, Notification, Permit, Site
+from .models import COMMON_PPE, GAS_LIMITS, Activity, Company, JournalEntry, Notification, Permit, Site, Zone
 from .serializers import (
     ActionSerializer, ActivitySerializer, CompanySerializer, JournalEntrySerializer,
-    NotificationSerializer, PermitListSerializer, PermitSerializer, SiteSerializer,
+    NotificationSerializer, PermitListSerializer, PermitSerializer, SiteSerializer, ZoneSerializer,
 )
 from .services import apply_action, notify, responsables, tenant_users
 
@@ -30,10 +30,18 @@ class TouchMixin:
 
 
 class SiteViewSet(TouchMixin, viewsets.ModelViewSet):
-    queryset = Site.objects.all()
+    queryset = Site.objects.prefetch_related("zones")
     serializer_class = SiteSerializer
     permission_classes = [IsResponsableOrReadOnly]
     pagination_class = None
+
+
+class ZoneViewSet(TouchMixin, viewsets.ModelViewSet):
+    queryset = Zone.objects.select_related("chantier")
+    serializer_class = ZoneSerializer
+    permission_classes = [IsResponsableOrReadOnly]
+    pagination_class = None
+    filterset_fields = ["chantier", "active"]
 
 
 class CompanyViewSet(TouchMixin, viewsets.ModelViewSet):
@@ -75,7 +83,7 @@ class PermitViewSet(TouchMixin, viewsets.ModelViewSet):
     http_method_names = ["get", "post", "patch", "head", "options"]
 
     def get_queryset(self):
-        qs = Permit.objects.select_related("activity", "site", "supervisor", "company")
+        qs = Permit.objects.select_related("activity", "site", "zone", "supervisor", "company")
         u = self.request.user
         # Amélioration : un superviseur ne voit que ses propres permis
         if not u.is_responsable:
@@ -118,10 +126,10 @@ class PermitViewSet(TouchMixin, viewsets.ModelViewSet):
         resp["Content-Disposition"] = 'attachment; filename="registre-permis.csv"'
         resp.write("﻿")
         w = csv.writer(resp, delimiter=";")
-        w.writerow(["N°", "Activité", "Chantier", "Localisation", "Superviseur", "Entreprise",
+        w.writerow(["N°", "Activité", "Chantier", "Site", "Localisation", "Superviseur", "Entreprise",
                     "Effectif", "Début", "Fin prévue", "Statut", "Risque", "Créé le"])
         for p in qs:
-            w.writerow([p.number, p.activity.name, p.site.name, p.location, p.supervisor.display_name,
+            w.writerow([p.number, p.activity.name, p.site.name, p.zone.name if p.zone else "", p.location, p.supervisor.display_name,
                         p.company.name if p.company else "", p.headcount,
                         timezone.localtime(p.start_at).strftime("%d/%m/%Y %H:%M"),
                         timezone.localtime(p.end_at).strftime("%d/%m/%Y %H:%M"),

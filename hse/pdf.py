@@ -119,7 +119,8 @@ def build_permit_pdf(permit):
 
     # Informations générales (2 colonnes)
     info = [
-        ("Chantier", permit.site.name), ("Localisation", permit.location),
+        ("Chantier", permit.site.name), ("Site", permit.zone.name if permit.zone else "—"), ("Localisation", permit.location),
+        ("Position GPS", f"{permit.gps_lat}, {permit.gps_lng} (± {permit.gps_accuracy or '?'} m)" if permit.gps_lat else "Non relevée"),
         ("Superviseur HSE", permit.supervisor.display_name), ("Responsable des travaux", permit.works_manager),
         ("Entreprise", permit.company.name if permit.company else "—"), ("Effectif", permit.headcount),
         ("Début", fmt(permit.start_at)), ("Fin prévue", fmt(permit.end_at)),

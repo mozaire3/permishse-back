@@ -5,6 +5,7 @@ from . import views
 
 router = DefaultRouter()
 router.register("sites", views.SiteViewSet)
+router.register("zones", views.ZoneViewSet)
 router.register("companies", views.CompanyViewSet)
 router.register("activities", views.ActivityViewSet)
 router.register("permits", views.PermitViewSet, basename="permit")
