@@ -7,6 +7,9 @@ from .models import User
 class UserSerializer(serializers.ModelSerializer):
     display_name = serializers.CharField(read_only=True)
     is_responsable = serializers.BooleanField(read_only=True)
+    is_controleur = serializers.BooleanField(read_only=True)
+    can_oversee = serializers.BooleanField(read_only=True)
+    role_label = serializers.CharField(source="get_role_display", read_only=True)
     organization_name = serializers.CharField(source="organization.name", read_only=True, default="")
     password = serializers.CharField(write_only=True, required=False, min_length=8)
 
@@ -14,7 +17,7 @@ class UserSerializer(serializers.ModelSerializer):
         model = User
         fields = [
             "id", "username", "first_name", "last_name", "email", "phone", "role",
-            "is_active", "display_name", "is_responsable", "last_seen", "organization_name", "password",
+            "is_active", "display_name", "is_responsable", "is_controleur", "can_oversee", "role_label", "last_seen", "organization_name", "password",
         ]
         read_only_fields = ["last_seen"]
 

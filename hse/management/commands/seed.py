@@ -40,6 +40,7 @@ class Command(BaseCommand):
                 ("responsable", "Awa", "Mensah", User.Role.RESPONSABLE),
                 ("superviseur", "Koffi", "Agbo", User.Role.SUPERVISEUR),
                 ("superviseur2", "Mariam", "Sossa", User.Role.SUPERVISEUR),
+                ("controle", "Rodrigue", "Hounkpatin", User.Role.CONTROLEUR),
             ]
             for username, fn, ln, role in demo:
                 u, created = User.objects.get_or_create(
@@ -48,5 +49,5 @@ class Command(BaseCommand):
                 if created:
                     u.set_password("demo12345")
                     u.save()
-            self.stdout.write("Comptes de démo : responsable / superviseur / superviseur2 — mot de passe demo12345")
+            self.stdout.write("Comptes de démo : responsable / superviseur / superviseur2 / controle — mot de passe demo12345")
         self.stdout.write(self.style.SUCCESS("Entreprise de démonstration prête."))

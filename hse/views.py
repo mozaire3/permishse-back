@@ -11,7 +11,7 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
 from accounts.middleware import touch_last_seen
-from accounts.permissions import IsContributor, IsResponsable, IsResponsableOrReadOnly
+from accounts.permissions import CanOversee, IsContributor, IsResponsable, IsResponsableOrReadOnly
 
 from .pdf import build_permit_pdf
 from .models import COMMON_PPE, GAS_LIMITS, Activity, Company, JournalEntry, Notification, Permit, Site, Zone
@@ -85,11 +85,11 @@ class PermitViewSet(TouchMixin, viewsets.ModelViewSet):
     def get_queryset(self):
         qs = Permit.objects.select_related("activity", "site", "zone", "supervisor", "company")
         u = self.request.user
-        # Amélioration : un superviseur ne voit que ses propres permis
-        if not u.is_responsable:
+        # Un superviseur ne voit que ses propres permis ; responsable et mission de contrôle voient tout
+        if not u.can_oversee:
             qs = qs.filter(supervisor=u)
         if self.action == "retrieve":
-            qs = qs.prefetch_related("risks", "photos", "events__actor")
+            qs = qs.prefetch_related("risks", "photos", "events__actor", "events__reply_to__actor")
         return qs
 
     def get_serializer_class(self):
@@ -118,7 +118,7 @@ class PermitViewSet(TouchMixin, viewsets.ModelViewSet):
         resp["Content-Disposition"] = f'attachment; filename="permis-{permit.number}.pdf"'
         return resp
 
-    @action(detail=False, methods=["get"], permission_classes=[IsResponsable])
+    @action(detail=False, methods=["get"], permission_classes=[CanOversee])
     def export(self, request):
         """Registre des permis au format CSV (ouvrable dans Excel)."""
         qs = self.filter_queryset(self.get_queryset())
@@ -147,7 +147,7 @@ class JournalViewSet(TouchMixin, mixins.CreateModelMixin, mixins.ListModelMixin,
 
     def get_queryset(self):
         qs = JournalEntry.objects.select_related("author", "site", "treated_by").prefetch_related("photos")
-        if not self.request.user.is_responsable:
+        if not self.request.user.can_oversee:
             qs = qs.filter(author=self.request.user)
         return qs
 
@@ -202,7 +202,7 @@ def reference(request):
 
 
 @api_view(["GET"])
-@permission_classes([IsResponsable])
+@permission_classes([CanOversee])
 def dashboard(request):
     now = timezone.now()
     today = timezone.localdate()
@@ -217,6 +217,7 @@ def dashboard(request):
         "online": online.count(),
         "submitted_today": filtered.filter(created_at__date=today).count(),
         "pending": filtered.filter(status=Permit.Status.EN_ATTENTE).count(),
+        "to_control": filtered.filter(status=Permit.Status.A_CONTROLER).count(),
         "validated": filtered.filter(status__in=Permit.ACTIVE_STATUSES).count(),
         "suspended": filtered.filter(status=Permit.Status.SUSPENDU).count(),
         "closed_today": filtered.filter(closed_at__date=today).count(),

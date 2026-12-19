@@ -102,6 +102,7 @@ class Permit(models.Model):
     class Status(models.TextChoices):
         EN_ATTENTE = "EN_ATTENTE", "En attente de validation"
         A_CORRIGER = "A_CORRIGER", "Correction demandée"
+        A_CONTROLER = "A_CONTROLER", "En attente de la mission de contrôle"
         VALIDE = "VALIDE", "Validé"
         TRANSMIS = "TRANSMIS", "Transmis (pour information)"
         REFUSE = "REFUSE", "Refusé"
@@ -110,7 +111,7 @@ class Permit(models.Model):
         CLOTURE = "CLOTURE", "Clôturé"
 
     # Statuts où le superviseur peut encore modifier son permis
-    EDITABLE_STATUSES = [Status.EN_ATTENTE, Status.A_CORRIGER, Status.VALIDE, Status.TRANSMIS]
+    EDITABLE_STATUSES = [Status.EN_ATTENTE, Status.A_CORRIGER, Status.A_CONTROLER, Status.VALIDE, Status.TRANSMIS]
     # Statuts où les travaux sont en cours sur le terrain
     ACTIVE_STATUSES = [Status.VALIDE, Status.TRANSMIS]
 
@@ -213,6 +214,7 @@ class PermitEvent(models.Model):
         SOUMIS = "SOUMIS", "Soumis"
         RESOUMIS = "RESOUMIS", "Renvoyé après correction"
         MODIFIE = "MODIFIE", "Modifié par le superviseur"
+        VALIDE_RESP = "VALIDE_RESP", "Validé par le responsable HSE"
         VALIDE = "VALIDE", "Validé"
         CORRECTION = "CORRECTION", "Correction demandée"
         OBSERVATION = "OBSERVATION", "Observation"
@@ -221,8 +223,11 @@ class PermitEvent(models.Model):
         REPRIS = "REPRIS", "Suspension levée"
         TERMINE = "TERMINE", "Fin des travaux déclarée"
         CLOTURE = "CLOTURE", "Clôturé"
+        MESSAGE = "MESSAGE", "Message"
 
     permit = models.ForeignKey(Permit, on_delete=models.CASCADE, related_name="events")
+    # Réponse à une observation, une demande de correction ou un autre message
+    reply_to = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True, related_name="replies")
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
     action = models.CharField(max_length=20, choices=Action.choices)
     comment = models.TextField(blank=True)

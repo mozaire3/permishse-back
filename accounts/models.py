@@ -6,6 +6,7 @@ class User(AbstractUser):
     class Role(models.TextChoices):
         SUPERVISEUR = "SUPERVISEUR", "Superviseur HSE"
         RESPONSABLE = "RESPONSABLE", "Responsable HSE"
+        CONTROLEUR = "CONTROLEUR", "Mission de contrôle"
         LECTEUR = "LECTEUR", "Lecteur"
 
     role = models.CharField(max_length=20, choices=Role.choices, default=Role.SUPERVISEUR)
@@ -19,6 +20,16 @@ class User(AbstractUser):
     @property
     def is_responsable(self):
         return self.role == self.Role.RESPONSABLE or self.is_superuser
+
+    @property
+    def is_controleur(self):
+        """Mission de contrôle : visa final des permis validés par le responsable."""
+        return self.role == self.Role.CONTROLEUR
+
+    @property
+    def can_oversee(self):
+        """Voit tous les permis et le tableau de bord (responsable ou mission de contrôle)."""
+        return self.is_responsable or self.is_controleur
 
     @property
     def display_name(self):

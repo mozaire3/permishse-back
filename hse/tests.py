@@ -27,6 +27,12 @@ class PermitWorkflowTests(TestCase):
         with schema_context("demo"):
             return Activity.objects.get(name=name)
 
+    def validate_fully(self, pid, resp):
+        """Visa du responsable puis de la mission de contrôle."""
+        self.post(f"/api/permits/{pid}/act/", {"action": "validate"}, resp)
+        r = self.post(f"/api/permits/{pid}/act/", {"action": "validate"}, self.login("controle"))
+        self.assertEqual(r.json()["status"], "VALIDE", r.content)
+
     def login(self, username):
         r = self.client.post("/api/auth/login/", {"username": username, "password": "demo12345"},
                              content_type="application/json")
@@ -63,7 +69,8 @@ class PermitWorkflowTests(TestCase):
         r = self.client.patch(f"/api/permits/{pid}/", json.dumps({"description": "Corrigé"}),
                               content_type="application/json", **sup)
         self.assertEqual(r.json()["status"], "EN_ATTENTE")
-        self.assertEqual(self.post(act_url, {"action": "validate"}, resp).json()["status"], "VALIDE")
+        self.assertEqual(self.post(act_url, {"action": "validate"}, resp).json()["status"], "A_CONTROLER")
+        self.assertEqual(self.post(act_url, {"action": "validate"}, self.login("controle")).json()["status"], "VALIDE")
         self.assertEqual(self.post(act_url, {"action": "finish"}, sup).json()["status"], "TERMINE")
         self.assertEqual(self.post(act_url, {"action": "close"}, resp).json()["status"], "CLOTURE")
 
@@ -93,7 +100,7 @@ class PermitWorkflowTests(TestCase):
         sup, resp = self.login("superviseur"), self.login("responsable")
         act = self.activity("Consignation électrique")
         pid = self.make_permit(sup, act).json()["id"]
-        self.post(f"/api/permits/{pid}/act/", {"action": "validate"}, resp)
+        self.validate_fully(pid, resp)
         patch = lambda auth, data: self.client.patch(f"/api/permits/{pid}/", json.dumps(data),
                                                      content_type="application/json", **auth)
         r = patch(sup, {"headcount": 6})
@@ -104,7 +111,7 @@ class PermitWorkflowTests(TestCase):
         self.assertEqual(patch(sup, {"headcount": 5}).json()["status"], "EN_ATTENTE")
         # Autre superviseur interdit, permis terminé non modifiable
         self.assertIn(patch(self.login("superviseur2"), {"headcount": 1}).status_code, (403, 404))
-        self.post(f"/api/permits/{pid}/act/", {"action": "validate"}, resp)
+        self.validate_fully(pid, resp)
         self.post(f"/api/permits/{pid}/act/", {"action": "finish"}, sup)
         self.assertEqual(patch(sup, {"headcount": 2}).status_code, 400)
 
@@ -176,3 +183,67 @@ class ZoneTests(PermitWorkflowTests):
         self.assertEqual(r.json()["gps_lat"], "6.350000")
         sites = self.client.get("/api/sites/", **sup).json()
         self.assertTrue(any(z["name"] == self.zone.name for s in sites for z in s["zones"]))
+
+
+class ControlMissionTests(PermitWorkflowTests):
+    def test_control_mission_is_final_step(self):
+        sup, resp, ctrl = self.login("superviseur"), self.login("responsable"), self.login("controle")
+        pid = self.make_permit(sup, self.activity("Consignation électrique")).json()["id"]
+        url = f"/api/permits/{pid}/act/"
+        # La mission de contrôle n'intervient pas avant le responsable
+        self.assertEqual(self.post(url, {"action": "validate"}, ctrl).status_code, 400)
+        r = self.post(url, {"action": "validate"}, resp).json()
+        self.assertEqual(r["status"], "A_CONTROLER")
+        # Le responsable ne peut pas donner le visa final
+        self.assertEqual(self.post(url, {"action": "validate"}, resp).status_code, 400)
+        # La mission de contrôle voit le permis, ses actions et une notification
+        detail = self.client.get(f"/api/permits/{pid}/", **ctrl).json()
+        self.assertEqual(set(detail["allowed_actions"]), {"validate", "request_correction", "observe", "refuse", "message"})
+        notes = self.client.get("/api/notifications/", **ctrl).json()
+        notes = notes["results"] if isinstance(notes, dict) else notes
+        self.assertTrue(any("à contrôler" in n["title"] for n in notes))
+        # Observation puis refus avec motif obligatoire
+        self.assertEqual(self.post(url, {"action": "observe", "comment": "Balisage ?"}, ctrl).status_code, 200)
+        self.assertEqual(self.post(url, {"action": "refuse"}, ctrl).status_code, 400)
+        r = self.post(url, {"action": "request_correction", "comment": "Ajouter la VAT"}, ctrl).json()
+        self.assertEqual(r["status"], "A_CORRIGER")
+        # Le superviseur corrige → retour chez le responsable, puis visa final
+        r = self.client.patch(f"/api/permits/{pid}/", json.dumps({"description": "VAT ajoutée"}),
+                              content_type="application/json", **sup)
+        self.assertEqual(r.json()["status"], "EN_ATTENTE")
+        self.validate_fully(pid, resp)
+        # La mission de contrôle accède au tableau de bord mais pas à l'administration
+        self.assertEqual(self.client.get("/api/dashboard/", **ctrl).status_code, 200)
+        self.assertEqual(self.client.post("/api/sites/", json.dumps({"name": "X"}),
+                                          content_type="application/json", **ctrl).status_code, 403)
+
+    def test_without_control_mission_manager_validation_is_final(self):
+        from accounts.models import User
+        User.objects.filter(username="controle").update(is_active=False)
+        sup, resp = self.login("superviseur"), self.login("responsable")
+        pid = self.make_permit(sup, self.activity("Consignation électrique")).json()["id"]
+        r = self.post(f"/api/permits/{pid}/act/", {"action": "validate"}, resp).json()
+        self.assertEqual(r["status"], "VALIDE")
+
+
+class PermitMessageTests(PermitWorkflowTests):
+    def test_reply_to_observation(self):
+        sup, resp = self.login("superviseur"), self.login("responsable")
+        pid = self.make_permit(sup, self.activity("Consignation électrique")).json()["id"]
+        url = f"/api/permits/{pid}/act/"
+        p = self.post(url, {"action": "observe", "comment": "Le balisage est-il en place ?"}, resp).json()
+        obs = [e for e in p["events"] if e["action"] == "OBSERVATION"][-1]
+        self.assertIn("message", self.client.get(f"/api/permits/{pid}/", **sup).json()["allowed_actions"])
+        # Message vide refusé ; réponse du superviseur sans changer le statut
+        self.assertEqual(self.post(url, {"action": "message", "comment": " "}, sup).status_code, 400)
+        r = self.post(url, {"action": "message", "comment": "Oui, depuis 7 h.", "reply_to": obs["id"]}, sup).json()
+        self.assertEqual(r["status"], "EN_ATTENTE")
+        reply = r["events"][-1]
+        self.assertEqual(reply["action"], "MESSAGE")
+        self.assertEqual(reply["reply_to"], obs["id"])
+        self.assertEqual(reply["reply_to_excerpt"]["comment"], "Le balisage est-il en place ?")
+        notes = self.client.get("/api/notifications/", **resp).json()
+        notes = notes["results"] if isinstance(notes, dict) else notes
+        self.assertTrue(any("message de" in n["title"] for n in notes))
+        # Un autre superviseur ne peut pas écrire sur ce permis
+        self.assertEqual(self.post(url, {"action": "message", "comment": "x"}, self.login("superviseur2")).status_code, 404)

@@ -9,27 +9,38 @@ from .models import Notification, Permit, PermitEvent
 S = Permit.Status
 A = PermitEvent.Action
 
-# action -> (rôle, statuts de départ autorisés, statut d'arrivée, motif obligatoire)
-TRANSITIONS = {
-    "validate": ("resp", [S.EN_ATTENTE], S.VALIDE, False),
-    "request_correction": ("resp", [S.EN_ATTENTE, S.TRANSMIS], S.A_CORRIGER, True),
-    "observe": ("resp", list(S.values), None, True),
-    "refuse": ("resp", [S.EN_ATTENTE, S.A_CORRIGER, S.TRANSMIS], S.REFUSE, True),
-    "suspend": ("resp", [S.VALIDE, S.TRANSMIS], S.SUSPENDU, True),
-    "resume": ("resp", [S.SUSPENDU], None, False),  # retour au statut actif précédent
-    "close": ("resp", [S.VALIDE, S.TRANSMIS, S.TERMINE, S.SUSPENDU], S.CLOTURE, False),
-    "finish": ("owner", [S.VALIDE, S.TRANSMIS], S.TERMINE, False),
+# action -> {rôle: statuts de départ autorisés}
+#   resp  = responsable HSE · ctrl = mission de contrôle · owner = superviseur du permis
+# Circuit « validation préalable » : superviseur → responsable (EN_ATTENTE) → mission de contrôle
+# (A_CONTROLER) → VALIDE. Sans mission de contrôle active, la validation du responsable est finale.
+ALL = list(S.values)
+RULES = {
+    "validate": {"resp": [S.EN_ATTENTE], "ctrl": [S.A_CONTROLER]},
+    "request_correction": {"resp": [S.EN_ATTENTE, S.TRANSMIS], "ctrl": [S.A_CONTROLER]},
+    "observe": {"resp": ALL, "ctrl": ALL},
+    "refuse": {"resp": [S.EN_ATTENTE, S.A_CORRIGER, S.TRANSMIS], "ctrl": [S.A_CONTROLER]},
+    "suspend": {"resp": [S.VALIDE, S.TRANSMIS], "ctrl": [S.VALIDE, S.TRANSMIS]},
+    "resume": {"resp": [S.SUSPENDU], "ctrl": [S.SUSPENDU]},
+    "close": {"resp": [S.VALIDE, S.TRANSMIS, S.TERMINE, S.SUSPENDU]},
+    "finish": {"owner": [S.VALIDE, S.TRANSMIS]},
+    # Échange de messages sur le permis (répondre à une observation…), sans changer le statut
+    "message": {"owner": ALL, "resp": ALL, "ctrl": ALL},
 }
+TARGET = {
+    "request_correction": S.A_CORRIGER, "refuse": S.REFUSE, "suspend": S.SUSPENDU,
+    "close": S.CLOTURE, "finish": S.TERMINE,
+}
+NEEDS_COMMENT = {"request_correction", "observe", "refuse", "suspend", "message"}
 
 ACTION_EVENT = {
     "validate": A.VALIDE, "request_correction": A.CORRECTION, "observe": A.OBSERVATION,
     "refuse": A.REFUSE, "suspend": A.SUSPENDU, "resume": A.REPRIS, "close": A.CLOTURE,
-    "finish": A.TERMINE,
+    "finish": A.TERMINE, "message": A.MESSAGE,
 }
 
 LEVEL = {
     "validate": "success", "request_correction": "warning", "observe": "info",
-    "refuse": "danger", "suspend": "danger", "resume": "success", "close": "info", "finish": "info",
+    "refuse": "danger", "suspend": "danger", "resume": "success", "close": "info", "finish": "info", "message": "info",
 }
 
 
@@ -40,6 +51,27 @@ def tenant_users():
 
 def responsables():
     return tenant_users().filter(role=get_user_model().Role.RESPONSABLE)
+
+
+def controleurs():
+    return tenant_users().filter(role=get_user_model().Role.CONTROLEUR)
+
+
+def user_roles(user, permit):
+    roles = set()
+    if user.is_responsable:
+        roles.add("resp")
+    if user.is_controleur:
+        roles.add("ctrl")
+    if permit.supervisor_id == user.id or user.is_responsable:
+        roles.add("owner")
+    return roles
+
+
+def allowed_actions(permit, user):
+    """Actions que cet utilisateur peut faire sur ce permis maintenant (utilisé par l'interface)."""
+    roles = user_roles(user, permit)
+    return [a for a, by_role in RULES.items() if any(permit.status in by_role.get(r, []) for r in roles)]
 
 
 def notify(users, title, body="", link="", level="info"):
@@ -76,22 +108,40 @@ def on_submitted(permit, resubmitted=False, event=None, comment=""):
     )
 
 
-@transaction.atomic
-def apply_action(permit, user, action, comment=""):
-    if action not in TRANSITIONS:
-        raise ValidationError({"action": "Action inconnue."})
-    role, sources, target, needs_comment = TRANSITIONS[action]
+def notify_discussion(permit, author, text):
+    """Prévient les autres intervenants du permis d'un nouveau message."""
+    people = {permit.supervisor_id: permit.supervisor}
+    people.update({u.id: u for u in responsables()})
+    reached_control = permit.status == S.A_CONTROLER or permit.events.filter(action=A.VALIDE_RESP).exists()
+    if reached_control:
+        people.update({u.id: u for u in controleurs()})
+    people.pop(author.id, None)
+    excerpt = text if len(text) <= 140 else text[:137] + "…"
+    notify(people.values(), f"Permis {permit.number} : message de {author.display_name}", excerpt,
+           f"/permis/{permit.id}", "info")
 
-    if role == "resp" and not user.is_responsable:
-        raise PermissionDenied("Seul le responsable HSE peut faire cette action.")
-    if role == "owner" and permit.supervisor_id != user.id and not user.is_responsable:
-        raise PermissionDenied("Seul le superviseur du permis peut faire cette action.")
-    if permit.status not in sources:
+
+@transaction.atomic
+def apply_action(permit, user, action, comment="", reply_to=None):
+    if action not in RULES:
+        raise ValidationError({"action": "Action inconnue."})
+    roles = user_roles(user, permit) & set(RULES[action])
+    if not roles:
+        raise PermissionDenied("Vous ne pouvez pas faire cette action sur ce permis.")
+    acting = next((r for r in ("ctrl", "resp", "owner") if r in roles and permit.status in RULES[action][r]), None)
+    if acting is None:
         raise ValidationError({"action": f"Impossible depuis le statut « {permit.get_status_display()} »."})
-    if needs_comment and not comment.strip():
+    if action in NEEDS_COMMENT and not comment.strip():
         raise ValidationError({"comment": "Un motif est obligatoire."})
 
-    if action == "resume":
+    event = ACTION_EVENT[action]
+    target = TARGET.get(action)
+    if action == "validate":
+        if acting == "resp" and controleurs().exists():
+            target, event = S.A_CONTROLER, A.VALIDE_RESP  # visa final par la mission de contrôle
+        else:
+            target = S.VALIDE
+    elif action == "resume":
         target = S.TRANSMIS if permit.activity.circuit == "INFORMATION" else S.VALIDE
 
     if target:
@@ -103,13 +153,33 @@ def apply_action(permit, user, action, comment=""):
             permit.closed_at = now
         permit.save(update_fields=["status", "decided_at", "closed_at", "updated_at"])
 
-    PermitEvent.objects.create(permit=permit, actor=user, action=ACTION_EVENT[action], comment=comment)
+    parent = None
+    if reply_to:
+        parent = permit.events.filter(pk=reply_to).first()
+        if parent is None:
+            raise ValidationError({"reply_to": "Message introuvable sur ce permis."})
+    PermitEvent.objects.create(permit=permit, actor=user, action=event, comment=comment, reply_to=parent)
 
-    label = dict(A.choices)[ACTION_EVENT[action]]
+    if action == "message":
+        notify_discussion(permit, user, comment)
+        return permit
+
+    label = dict(A.choices)[event].lower()
     link = f"/permis/{permit.id}"
-    if role == "resp":
-        notify([permit.supervisor], f"Permis {permit.number} : {label.lower()}", comment, link, LEVEL[action])
+    title = f"Permis {permit.number} : {label}"
+    where = f"{permit.activity} · {permit.site}"
+    if event == A.VALIDE_RESP:
+        notify([permit.supervisor], title, "En attente du visa de la mission de contrôle.", link, "info")
+        notify(controleurs(), f"Permis {permit.number} à contrôler",
+               f"{where} · validé par {user.display_name}", link, "warning")
+    elif acting == "ctrl":
+        by = f"Mission de contrôle ({user.display_name})"
+        notify([permit.supervisor], title, comment or by, link, LEVEL[action])
+        notify(responsables(), title, f"{by} — {comment}" if comment else by, link, LEVEL[action])
+    elif acting == "resp":
+        notify([permit.supervisor], title, comment, link, LEVEL[action])
     else:
-        notify(responsables(), f"Permis {permit.number} : {label.lower()}",
-               f"{permit.activity} · {permit.site}", link, LEVEL[action])
+        notify(responsables(), title, where, link, LEVEL[action])
+        if action == "finish":
+            notify(controleurs(), title, where, link, LEVEL[action])
     return permit

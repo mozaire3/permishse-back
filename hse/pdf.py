@@ -197,8 +197,9 @@ def build_permit_pdf(permit):
     # Signatures
     sig = Table([[p("<b>Superviseur HSE</b><br/>" + permit.supervisor.display_name, SMALL),
                   p("<b>Responsable des travaux</b><br/>" + permit.works_manager, SMALL),
-                  p("<b>Responsable HSE</b>", SMALL)],
-                 ["", "", ""]], colWidths=[W / 3] * 3, rowHeights=[None, 22 * mm])
+                  p("<b>Responsable HSE</b>", SMALL),
+                  p("<b>Mission de contrôle</b><br/>Visa final", SMALL)],
+                 ["", "", "", ""]], colWidths=[W / 4] * 4, rowHeights=[None, 22 * mm])
     sig.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.5, LINE), ("INNERGRID", (0, 0), (-1, -1), 0.5, LINE),
                              ("VALIGN", (0, 0), (-1, -1), "TOP")]))
     story += [KeepTogether([Paragraph("Signatures", H2), sig])]

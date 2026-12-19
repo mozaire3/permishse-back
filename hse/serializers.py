@@ -9,7 +9,7 @@ from .models import (
     GAS_LIMITS, Activity, Company, JournalEntry, JournalPhoto, Notification, Permit,
     PermitEvent, PermitPhoto, RiskRow, Site, risk_level, Zone,
 )
-from .services import initial_status, on_submitted
+from .services import initial_status, on_submitted, allowed_actions
 
 MAX_PHOTOS = 8
 
@@ -88,11 +88,22 @@ class RiskRowSerializer(serializers.ModelSerializer):
 
 class EventSerializer(serializers.ModelSerializer):
     actor_name = serializers.CharField(source="actor.display_name", default="", read_only=True)
+    actor_role = serializers.CharField(source="actor.get_role_display", default="", read_only=True)
+    actor_id = serializers.IntegerField(source="actor.id", default=None, read_only=True)
     action_label = serializers.CharField(source="get_action_display", read_only=True)
+    reply_to_excerpt = serializers.SerializerMethodField()
 
     class Meta:
         model = PermitEvent
-        fields = ["id", "action", "action_label", "comment", "actor_name", "created_at"]
+        fields = ["id", "action", "action_label", "comment", "actor_id", "actor_name", "actor_role", "created_at",
+                  "reply_to", "reply_to_excerpt"]
+
+    def get_reply_to_excerpt(self, obj):
+        if not obj.reply_to_id or not obj.reply_to:
+            return None
+        r = obj.reply_to
+        text = r.comment if len(r.comment) <= 90 else r.comment[:87] + "…"
+        return {"actor_name": r.actor.display_name if r.actor else "", "label": r.get_action_display(), "comment": text}
 
 
 class PhotoSerializer(serializers.ModelSerializer):
@@ -131,16 +142,22 @@ class PermitSerializer(PermitListSerializer):
     remove_photos = serializers.ListField(child=serializers.IntegerField(), write_only=True, required=False)
     failed_checks = serializers.ListField(read_only=True)
     gas_limits = serializers.SerializerMethodField()
+    allowed_actions = serializers.SerializerMethodField()
 
     class Meta(PermitListSerializer.Meta):
         fields = PermitListSerializer.Meta.fields + [
             "works_manager", "company", "description", "extra_data", "checks", "gas", "ppe",
             "observations", "commitment", "client_uuid", "risks", "photos", "events",
             "new_photos", "remove_photos", "failed_checks", "gas_limits", "decided_at", "closed_at",
+            "allowed_actions",
         ]
         read_only_fields = ["supervisor", "status", "risk_level"]
         # L'unicité est gérée dans create() : un renvoi renvoie le permis existant
         extra_kwargs = {"client_uuid": {"validators": []}}
+
+    def get_allowed_actions(self, obj):
+        req = self.context.get("request")
+        return allowed_actions(obj, req.user) if req and req.user.is_authenticated else []
 
     def get_gas_limits(self, obj):
         return GAS_LIMITS
@@ -209,7 +226,7 @@ class PermitSerializer(PermitListSerializer):
         if previous == S.A_CORRIGER:
             # Correction demandée : renvoi dans le circuit normal
             instance.status = initial_status(instance)
-        elif previous == S.VALIDE:
+        elif previous in (S.VALIDE, S.A_CONTROLER):
             # Un permis validé puis modifié doit être revalidé avant de reprendre les travaux
             instance.status = S.EN_ATTENTE
         instance.save()
@@ -218,14 +235,15 @@ class PermitSerializer(PermitListSerializer):
         if previous == S.A_CORRIGER:
             on_submitted(instance, resubmitted=True)
         else:
-            note = "Permis validé modifié : nouvelle validation requise." if previous == S.VALIDE else ""
+            note = "Permis validé modifié : nouvelle validation requise." if previous in (S.VALIDE, S.A_CONTROLER) else ""
             on_submitted(instance, event=PermitEvent.Action.MODIFIE, comment=note)
         return instance
 
 
 class ActionSerializer(serializers.Serializer):
     action = serializers.CharField()
-    comment = serializers.CharField(required=False, allow_blank=True, default="")
+    comment = serializers.CharField(required=False, allow_blank=True, default="", max_length=2000)
+    reply_to = serializers.IntegerField(required=False, allow_null=True, default=None)
 
 
 class JournalEntrySerializer(serializers.ModelSerializer):

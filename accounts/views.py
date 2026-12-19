@@ -12,7 +12,7 @@ from tenants.models import Organization
 
 from .middleware import touch_last_seen
 from .models import User
-from .permissions import IsResponsable
+from .permissions import IsResponsable, IsResponsableOrOverseerRead
 from .serializers import LoginSerializer, SignupSerializer, UserSerializer
 
 
@@ -64,7 +64,7 @@ class UserViewSet(viewsets.ModelViewSet):
 
     queryset = User.objects.none()
     serializer_class = UserSerializer
-    permission_classes = [IsResponsable]
+    permission_classes = [IsResponsableOrOverseerRead]
     search_fields = ["username", "first_name", "last_name", "email"]
     filterset_fields = ["role", "is_active"]
     pagination_class = None
