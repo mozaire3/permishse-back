@@ -2,19 +2,19 @@
 
 La mise en page reprend les formulaires papier (docs/*.pdf) : en-tête avec le logo de
 l'entreprise HSE et celui de l'entreprise intervenante, bandeau d'urgence, sections
-numérotées, mesures « Requis / Fait / N/A », visas. Le permis est en portrait,
-l'analyse de risques en paysage.
+numérotées, mesures « Requis / Fait / N/A », visas. Le permis et l'analyse
+de risques sont en portrait (A4).
 """
 from io import BytesIO
 
 from django.utils import timezone
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_RIGHT
-from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import (
-    BaseDocTemplate, Frame, Image, KeepTogether, NextPageTemplate, PageBreak, PageTemplate, Paragraph, Spacer,
+    BaseDocTemplate, Frame, Image, KeepTogether, PageBreak, PageTemplate, Paragraph, Spacer,
     Table, TableStyle,
 )
 
@@ -52,7 +52,6 @@ WHITE = ParagraphStyle("White", parent=BODY, textColor=colors.white, fontName="H
 
 MARGIN = 12 * mm
 PORTRAIT_W = A4[0] - 2 * MARGIN
-LANDSCAPE_W = landscape(A4)[0] - 2 * MARGIN
 
 CHECKED = '<font name="ZapfDingbats" color="#1f4e79">n</font>'
 UNCHECKED = '<font name="ZapfDingbats" color="#b6bcc6">q</font>'
@@ -482,7 +481,7 @@ def build_permit(ctx, story):
 
 
 def build_analysis(ctx, story):
-    pm, W = ctx.permit, LANDSCAPE_W
+    pm, W = ctx.permit, PORTRAIT_W
     story.append(header(ctx, W, "Analyse de risques", [
         ("N° analyse", pm.analysis_number), ("Permis associé", pm.number),
         ("Code doc./Rév.", f"{ctx.code('ANALYSE')} / {ctx.settings.revision}"),
@@ -496,7 +495,7 @@ def build_analysis(ctx, story):
 
     story += [bar(1, "Informations générales", "Mêmes champs que le permis de travail", W), Spacer(1, 2),
               fields(info_pairs(ctx) + [("Activité", pm.activity.name), ("Matériels", pm.materials),
-                                        ("Description des travaux", pm.description)], W, cols=3)]
+                                        ("Description des travaux", pm.description)], W, cols=2)]
 
     # Barème
     story += [Spacer(1, 4), bar(2, "Niveaux de risque", "Un seul niveau par risque, évalué avant la mise en place des mesures", W),
@@ -528,8 +527,8 @@ def build_analysis(ctx, story):
                 styles.append(("BACKGROUND", (4 + j, i), (4 + j, i), colors.HexColor(RISK_COLORS[lv][1])))
         row += [p(r.mesures), p(" ".join(r.codes or []), CELL_C)]
         data.append(row)
-    cw = [8 * mm, W * .27, 8 * mm, 8 * mm] + [15 * mm] * 4
-    cw += [W - sum(cw) - 18 * mm, 18 * mm]
+    cw = [7 * mm, W * .25, 7 * mm, 7 * mm] + [12 * mm] * 4
+    cw += [W - sum(cw) - 13 * mm, 13 * mm]
     t = Table(data, colWidths=cw, repeatRows=1)
     t.setStyle(grid_style(styles + [("VALIGN", (0, 1), (-1, -1), "TOP")]))
     story.append(t)
@@ -623,20 +622,16 @@ def build_permit_pdf(permit):
     doc.permit_number = permit.number
     doc.status_label = permit.get_status_display()
     pw, ph = A4
-    lw, lh = landscape(A4)
     doc.addPageTemplates([
         PageTemplate("portrait", [Frame(MARGIN, 12 * mm, pw - 2 * MARGIN, ph - MARGIN - 12 * mm, id="p",
                                         leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)],
                      onPage=page_decor, pagesize=A4),
-        PageTemplate("landscape", [Frame(MARGIN, 12 * mm, lw - 2 * MARGIN, lh - MARGIN - 12 * mm, id="l",
-                                         leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)],
-                     onPage=page_decor, pagesize=landscape(A4)),
     ])
     story = []
     build_permit(ctx, story)
-    story += [NextPageTemplate("landscape"), PageBreak()]
+    story.append(PageBreak())
     build_analysis(ctx, story)
-    story += [NextPageTemplate("portrait"), PageBreak()]
+    story.append(PageBreak())
     build_annexes(ctx, story)
     doc.build(story)
     return buf.getvalue()
