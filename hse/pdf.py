@@ -137,7 +137,7 @@ class Ctx:
         return codes.get(key) or default
 
 
-def header(ctx, width, title, meta):
+def header(ctx, width, title, meta, subtitle=""):
     """[logo HSE | titre + entreprise | logo intervenante | N° / code / révision / date]."""
     lw, mw = 34 * mm, 52 * mm
     tw = width - 2 * lw - mw
@@ -146,7 +146,10 @@ def header(ctx, width, title, meta):
     company_name = ctx.company.name if ctx.company else "Entreprise intervenante"
     t = Table([[
         logo_cell(ctx.settings.logo, "LOGO<br/>ENTREPRISE HSE", lw),
-        [p(title.upper(), TITLE, raw=True), Spacer(1, 2), p(ctx.org_name or "Nom de l'entreprise", CENTER)],
+        [p(title.upper(), TITLE, raw=True), Spacer(1, 2),
+         *([p(subtitle, ParagraphStyle("sub", parent=CENTER, textColor=INK, fontSize=8), raw=True), Spacer(1, 2)]
+           if subtitle else []),
+         p(ctx.org_name or "Nom de l'entreprise", CENTER)],
         [logo_cell(ctx.company.logo if ctx.company else None, "LOGO<br/>ENTREPRISE INTERVENANTE", lw),
          p(company_name, CENTER)],
         meta_t,

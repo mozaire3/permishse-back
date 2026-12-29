@@ -453,3 +453,66 @@ class SignatureTests(PermitTemplateTests):
         r = self.client.patch(f"/api/permits/{pid}/", json.dumps({"form_data": {"executants": [], "atmosphere": []}}),
                               content_type="application/json", **sup)
         self.assertEqual(set(r.json()["sign_offs"]), {"demande", "team-t1"})
+
+
+class FieldSheetTests(PermitWorkflowTests):
+    """Fiches d'inspection et de sensibilisation."""
+
+    def base(self, **over):
+        d = dict(site=self.zone.chantier_id, zone=self.zone.id, date="2026-12-29", start_time="08:00",
+                 end_time="08:30", location="Parc engins", gps_lat="6.351234", gps_lng="2.432100", gps_accuracy=10,
+                 signature=PNG)
+        d.update(over)
+        return d
+
+    def test_inspection_rights_and_pdf(self):
+        sup, sup2, resp = self.login("superviseur"), self.login("superviseur2"), self.login("responsable")
+        body = self.base(items=[
+            {"equipment": "Grue mobile", "reference": "GM-12", "result": "CONFORME", "photo": PNG},
+            {"equipment": "Groupe électrogène", "reference": "GE-3", "result": "NON_CONFORME", "observations": "Fuite"},
+        ])
+        self.assertEqual(self.post("/api/inspections/", {**body, "signature": ""}, sup).status_code, 400)
+        r = self.post("/api/inspections/", body, sup)
+        self.assertEqual(r.status_code, 201, r.content)
+        d = r.json()
+        self.assertTrue(d["number"].startswith("INS-"))
+        self.assertEqual((d["items_count"], d["non_conformities"]), (2, 1))
+        self.assertTrue(d["items"][0]["photo"] and d["signature_url"])
+        iid = d["id"]
+        # Le superviseur 2 ne voit pas la fiche ; le responsable la voit
+        self.assertEqual(self.client.get(f"/api/inspections/{iid}/", **sup2).status_code, 404)
+        self.assertEqual(self.client.get(f"/api/inspections/{iid}/", **resp).status_code, 200)
+        # Modification : la photo de la ligne 1 est conservée (URL renvoyée telle quelle)
+        items = d["items"]
+        items[1]["result"] = "CONFORME"
+        r = self.client.patch(f"/api/inspections/{iid}/", json.dumps({"items": items}),
+                              content_type="application/json", **sup)
+        self.assertEqual(r.json()["non_conformities"], 0)
+        self.assertTrue(r.json()["items"][0]["photo"])
+        pdf = self.client.get(f"/api/inspections/{iid}/pdf/", **sup)
+        self.assertTrue(pdf.content.startswith(b"%PDF"))
+        # Visa du responsable : plus de modification ensuite
+        self.assertEqual(self.post(f"/api/inspections/{iid}/review/", {}, sup).status_code, 403)
+        self.assertEqual(self.post(f"/api/inspections/{iid}/review/", {"comment": "OK"}, resp).json()["status"], "VISEE")
+        r = self.client.patch(f"/api/inspections/{iid}/", json.dumps({"location": "x"}),
+                              content_type="application/json", **sup)
+        self.assertEqual(r.status_code, 400)
+
+    def test_awareness_session(self):
+        sup, resp = self.login("superviseur"), self.login("responsable")
+        body = self.base(kind="PRESTART", theme="Travail en hauteur et port du harnais",
+                         risks=[{"danger": "Chute", "risque": "Blessure", "mesures": "Harnais"}],
+                         people=[{"role": "PARTICIPANT", "name": "Ali", "function": "Soudeur", "signature": PNG}])
+        self.assertEqual(self.post("/api/sensibilisations/", body, sup).status_code, 400)  # animateur requis
+        body["people"].append({"role": "ANIMATEUR", "name": "Koffi Agbo", "signature": PNG})
+        r = self.post("/api/sensibilisations/", body, sup)
+        self.assertEqual(r.status_code, 201, r.content)
+        d = r.json()
+        self.assertTrue(d["number"].startswith("SEN-"))
+        self.assertEqual(d["participants_count"], 1)
+        self.assertEqual(d["kind_label"], "Pré-start meeting")
+        self.assertEqual(len(self.client.get("/api/sensibilisations/", **resp).json()["results"]
+                             if isinstance(self.client.get("/api/sensibilisations/", **resp).json(), dict)
+                             else self.client.get("/api/sensibilisations/", **resp).json()), 1)
+        pdf = self.client.get(f"/api/sensibilisations/{d['id']}/pdf/", **resp)
+        self.assertTrue(pdf.content.startswith(b"%PDF"))

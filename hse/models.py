@@ -456,3 +456,145 @@ class ProcedureEvent(models.Model):
 
     class Meta:
         ordering = ["created_at"]
+
+
+# ---------------------------------------------------------------------------
+# Fiches terrain : inspection des équipements et engins, sensibilisation
+# (formulaires docs/inspection-vierge.pdf et docs/sensibilisation-vierge.pdf)
+# ---------------------------------------------------------------------------
+
+def fieldwork_path(instance, filename):
+    owner = getattr(instance, "inspection_id", None) or getattr(instance, "session_id", None) or "x"
+    folder = "inspections" if isinstance(instance, (Inspection, InspectionItem)) else "sensibilisations"
+    return f"{connection.schema_name}/{folder}/{owner if owner != 'x' else instance.pk or 'new'}/{filename}"
+
+
+def next_number(model, prefix):
+    year = timezone.now().year
+    last = model.objects.filter(number__startswith=f"{prefix}-{year}-").order_by("-number").first()
+    seq = int(last.number.split("-")[-1]) + 1 if last else 1
+    return f"{prefix}-{year}-{seq:04d}"
+
+
+class FieldSheet(models.Model):
+    """Champs communs aux deux fiches (en-tête et bandeau du formulaire)."""
+
+    class Status(models.TextChoices):
+        SOUMISE = "SOUMISE", "Soumise"
+        VISEE = "VISEE", "Visée par le responsable"
+
+    number = models.CharField(max_length=20, unique=True, editable=False)
+    author = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+",
+                               verbose_name="Superviseur HSE")
+    site = models.ForeignKey(Site, on_delete=models.PROTECT, related_name="+", verbose_name="Chantier")
+    zone = models.ForeignKey(Zone, on_delete=models.PROTECT, null=True, blank=True, related_name="+", verbose_name="Site")
+    company = models.ForeignKey(Company, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+                                verbose_name="Entreprise intervenante")
+    date = models.DateField()
+    start_time = models.TimeField("Heure de début")
+    end_time = models.TimeField("Heure de fin", null=True, blank=True)
+    location = models.CharField("Lieu", max_length=200)
+    gps_lat = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    gps_lng = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    gps_accuracy = models.PositiveIntegerField(null=True, blank=True)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.SOUMISE)
+    # Signature tracée du superviseur HSE
+    signature = models.ImageField(upload_to=fieldwork_path, blank=True)
+    signed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+                                    related_name="+")
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_comment = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    PREFIX = ""
+
+    class Meta:
+        abstract = True
+        ordering = ["-date", "-created_at"]
+
+    def save(self, *args, **kwargs):
+        if not self.number:
+            self.number = next_number(type(self), self.PREFIX)
+        super().save(*args, **kwargs)
+
+
+class Inspection(FieldSheet):
+    """Fiche d'inspection des équipements et engins."""
+    PREFIX = "INS"
+
+    class Meta(FieldSheet.Meta):
+        pass
+
+    def __str__(self):
+        return self.number
+
+    @property
+    def non_conformities(self):
+        return [i for i in self.items.all() if i.result == InspectionItem.Result.NON_CONFORME]
+
+
+class InspectionItem(models.Model):
+    class Result(models.TextChoices):
+        CONFORME = "CONFORME", "Conforme"
+        NON_CONFORME = "NON_CONFORME", "Non conforme"
+
+    inspection = models.ForeignKey(Inspection, on_delete=models.CASCADE, related_name="items")
+    order = models.PositiveSmallIntegerField(default=0)
+    equipment = models.CharField("Équipement ou engin", max_length=150)
+    reference = models.CharField("Numéro", max_length=80, blank=True)
+    result = models.CharField(max_length=15, choices=Result.choices)
+    observations = models.TextField(blank=True)
+    # Photo de la fiche de l'équipement (carnet, étiquette de vérification…)
+    photo = models.ImageField(upload_to=fieldwork_path, blank=True)
+
+    class Meta:
+        ordering = ["order", "id"]
+
+
+class Awareness(FieldSheet):
+    """Séance de sensibilisation : pré-start meeting ou quart d'heure sécurité."""
+    PREFIX = "SEN"
+
+    class Kind(models.TextChoices):
+        PRESTART = "PRESTART", "Pré-start meeting"
+        QUART_HEURE = "QUART_HEURE", "Quart d'heure sécurité"
+
+    kind = models.CharField("Type de séance", max_length=15, choices=Kind.choices, default=Kind.QUART_HEURE)
+    theme = models.TextField("Thème de la sensibilisation")
+
+    class Meta(FieldSheet.Meta):
+        pass
+
+    def __str__(self):
+        return self.number
+
+
+class AwarenessRisk(models.Model):
+    session = models.ForeignKey(Awareness, on_delete=models.CASCADE, related_name="risks")
+    order = models.PositiveSmallIntegerField(default=0)
+    danger = models.CharField(max_length=200)
+    risque = models.CharField(max_length=200, blank=True)
+    mesures = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["order", "id"]
+
+
+class AwarenessPerson(models.Model):
+    """Animateur ou participant, avec sa signature tracée."""
+
+    class Role(models.TextChoices):
+        ANIMATEUR = "ANIMATEUR", "Animateur"
+        PARTICIPANT = "PARTICIPANT", "Participant"
+
+    session = models.ForeignKey(Awareness, on_delete=models.CASCADE, related_name="people")
+    role = models.CharField(max_length=12, choices=Role.choices)
+    order = models.PositiveSmallIntegerField(default=0)
+    name = models.CharField("Nom et prénom", max_length=150)
+    function = models.CharField("Fonction", max_length=150, blank=True)
+    signature = models.ImageField(upload_to=fieldwork_path, blank=True)
+
+    class Meta:
+        ordering = ["role", "order", "id"]

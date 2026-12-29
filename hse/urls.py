@@ -2,12 +2,15 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from . import views
+from .fieldwork import AwarenessViewSet, InspectionViewSet
 from .procedures import ProcedureViewSet
 
 router = DefaultRouter()
 router.register("sites", views.SiteViewSet)
 router.register("zones", views.ZoneViewSet)
 router.register("procedures", ProcedureViewSet, basename="procedure")
+router.register("inspections", InspectionViewSet, basename="inspection")
+router.register("sensibilisations", AwarenessViewSet, basename="sensibilisation")
 router.register("companies", views.CompanyViewSet)
 router.register("activities", views.ActivityViewSet)
 router.register("permits", views.PermitViewSet, basename="permit")
