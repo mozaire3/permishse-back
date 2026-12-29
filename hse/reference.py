@@ -1,5 +1,6 @@
 """Données de référence chargées dans le schéma de chaque nouvelle entreprise."""
 from .models import Activity
+from .permit_templates import ACTIVITY_KINDS, GENERAL
 
 
 def R(danger, risque, g, p, mesures):
@@ -134,4 +135,5 @@ ACTIVITIES = [
 def load_reference_data():
     """Activités types (modèles de risques, EPI, vérifications) — idempotent."""
     for i, a in enumerate(ACTIVITIES):
-        Activity.objects.update_or_create(name=a["name"], defaults={**a, "order": i})
+        kind = ACTIVITY_KINDS.get(a["name"], GENERAL)
+        Activity.objects.update_or_create(name=a["name"], defaults={**a, "order": i, "permit_kind": kind})

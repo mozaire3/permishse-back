@@ -16,6 +16,8 @@ router.register("notifications", views.NotificationViewSet, basename="notificati
 
 urlpatterns = [
     path("reference/", views.reference),
+    path("document-settings/", views.document_settings),
+    path("permit-templates/", views.permit_templates),
     path("dashboard/", views.dashboard),
     path("", include(router.urls)),
 ]

@@ -294,3 +294,126 @@ class ProcedureTests(PermitWorkflowTests):
         notes = self.client.get("/api/notifications/", **resp).json()
         notes = notes["results"] if isinstance(notes, dict) else notes
         self.assertTrue(any("validée" in n["title"] for n in notes))
+
+
+class PermitTemplateTests(PermitWorkflowTests):
+    """Modèles de permis (docs/*.pdf), analyse de risques, en-tête et logos."""
+
+    def hot_permit(self, auth, **over):
+        act = self.activity("Travaux de soudage (point chaud)")
+        body = dict(
+            activity=act.id, site=self.zone.chantier_id, zone=self.zone.id, location="Atelier", works_manager="Jean",
+            headcount=2, start_at="2026-12-17T08:00:00Z", end_at="2026-12-17T17:00:00Z", materials="Poste",
+            description="Soudure", ppe=["Casque", "Gants de soudage"], commitment=True,
+            risks=[{"danger": "Incendie", "risque": "Brûlures", "g": 3, "p": 2, "mesures": "Extincteur", "codes": ["T", "E"]}],
+            checks=[{"n": i, "phase": "avant", "label": f"Mesure {i}", "answer": "FAIT"} for i in range(1, 20)],
+            form_data={"work_types": ["Soudage"], "dangers": ["Incendie / explosion"], "epc": ["Extincteur portatif"],
+                       "executants": [{"name": "Ali", "company": "Sotrabe"}], "atmosphere": []},
+            analysis={"decision": "AUTORISE", "conditions": "", "team": [{"name": "Ali", "function": "Soudeur"}]},
+        )
+        body.update(over)
+        return self.post("/api/permits/", body, auth)
+
+    def test_templates_endpoint(self):
+        r = self.client.get("/api/permit-templates/", **self.login("controle"))
+        self.assertEqual(r.status_code, 200)
+        t = r.json()["templates"]
+        self.assertEqual(set(t), {"GENERAL", "CHAUD", "HAUTEUR", "CONFINE", "LEVAGE"})
+        self.assertEqual(sum(len(ph["items"]) for ph in t["CHAUD"]["phases"]), 19)
+        self.assertEqual(sum(len(ph["items"]) for ph in t["HAUTEUR"]["phases"]), 37)
+        self.assertEqual(sum(len(ph["items"]) for ph in t["CONFINE"]["phases"]), 21)
+        self.assertEqual(sum(len(ph["items"]) for ph in t["LEVAGE"]["phases"]), 28)
+        self.assertEqual([lv["label"] for lv in r.json()["risk_levels"]], ["Faible", "Modéré", "Élevé", "Grave"])
+        self.assertEqual(self.activity("Espace confiné").permit_kind, "CONFINE")
+
+    def test_hot_work_permit(self):
+        sup = self.login("superviseur")
+        r = self.hot_permit(sup)
+        self.assertEqual(r.status_code, 201, r.content)
+        d = r.json()
+        self.assertEqual(d["permit_kind"], "CHAUD")
+        self.assertEqual(d["analysis_number"], d["number"].replace("PT-", "AR-"))
+        self.assertEqual(d["risks"][0]["codes"], ["T", "E"])
+        self.assertEqual(d["form_data"]["work_types"], ["Soudage"])
+        self.assertEqual(d["signatures"]["demande"]["name"], d["supervisor_name"])
+        self.assertIsNone(d["signatures"]["approbation"])
+        # Validité de 24 h au plus
+        self.assertEqual(self.hot_permit(sup, end_at="2026-12-18T09:00:00Z").status_code, 400)
+        # Codes de mesures inconnus
+        bad = [{"danger": "x", "risque": "y", "g": 1, "p": 1, "mesures": "", "codes": ["Z"]}]
+        self.assertEqual(self.hot_permit(sup, risks=bad).status_code, 400)
+
+    def test_grave_risk_cannot_be_authorised(self):
+        sup = self.login("superviseur")
+        grave = [{"danger": "Explosion", "risque": "Mort", "g": 4, "p": 3, "mesures": "", "codes": []}]
+        self.assertEqual(self.hot_permit(sup, risks=grave).status_code, 400)
+        r = self.hot_permit(sup, risks=grave, analysis={"decision": "SOUS_CONDITIONS", "team": []})
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(r.json()["risk_level"], "CRITIQUE")
+
+    def test_required_measure_and_atmosphere_alerts(self):
+        sup = self.login("superviseur")
+        checks = [{"n": 1, "phase": "avant", "label": "Quart d'heure", "answer": "REQUIS"}]
+        atmos = [{"at": "2026-12-17T08:00", "o2": "20.9", "lie": "0", "h2s": "0", "co": "20", "name": "A"},
+                 {"at": "2026-12-17T09:00", "o2": "20.9", "lie": "0", "h2s": "6", "co": "21", "name": "A"}]
+        r = self.hot_permit(sup, checks=checks, form_data={"atmosphere": atmos})
+        self.assertEqual(r.status_code, 201, r.content)
+        d = r.json()
+        self.assertEqual(d["failed_checks"], ["Quart d'heure"])
+        self.assertEqual(sorted(d["alerts"]["gas"]), ["co", "h2s"])
+        self.assertEqual(d["gas"]["co"], "21")  # dernière mesure reprise comme mesure principale
+        ok = self.hot_permit(sup, form_data={"atmosphere": atmos[:1]}).json()
+        self.assertEqual(ok["alerts"]["gas"], [])  # CO ≤ 20 : dans le seuil
+
+    def test_signatures_follow_workflow_and_closure(self):
+        sup, resp = self.login("superviseur"), self.login("responsable")
+        pid = self.hot_permit(sup).json()["id"]
+        self.validate_fully(pid, resp)
+        d = self.client.get(f"/api/permits/{pid}/", **sup).json()
+        self.assertTrue(d["signatures"]["approbation"] and d["signatures"]["visa"])
+        r = self.post(f"/api/permits/{pid}/act/", {"action": "finish",
+                                                   "closure": {"checks": ["Personnel sorti de la zone"], "status": "TERMINES"}}, sup)
+        self.assertEqual(r.json()["status"], "TERMINE")
+        self.assertEqual(r.json()["form_data"]["closure"]["status"], "TERMINES")
+        self.assertIsNotNone(r.json()["signatures"]["fin"])
+        # Une modification remet les visas à zéro
+        pid2 = self.hot_permit(sup).json()["id"]
+        self.validate_fully(pid2, resp)
+        r = self.client.patch(f"/api/permits/{pid2}/", json.dumps({"description": "Modifié"}),
+                              content_type="application/json", **sup)
+        self.assertIsNone(r.json()["signatures"]["approbation"])
+        self.assertIsNone(r.json()["signatures"]["visa"])
+
+    def test_header_settings_and_logos(self):
+        from django.test.client import MULTIPART_CONTENT, encode_multipart, BOUNDARY
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        import base64
+        sup, resp = self.login("superviseur"), self.login("responsable")
+        png = base64.b64decode(PNG.split(",")[1])
+
+        def patch(url, data, auth):
+            return self.client.patch(url, encode_multipart(BOUNDARY, data), content_type=MULTIPART_CONTENT, **auth)
+
+        self.assertEqual(self.client.patch("/api/document-settings/", json.dumps({"revision": "02"}),
+                                           content_type="application/json", **sup).status_code, 403)
+        r = patch("/api/document-settings/", {"logo": SimpleUploadedFile("hse.png", png, "image/png"),
+                                              "emergency_phone": "+229 01 00 00 00",
+                                              "doc_codes": json.dumps({"CHAUD": "PF-02"})}, resp)
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertTrue(r.json()["logo"])
+        self.assertEqual(r.json()["doc_codes"]["CHAUD"], "PF-02")
+        self.assertEqual(r.json()["display_name"], "Entreprise de démonstration")
+
+        companies = self.client.get("/api/companies/", **resp).json()
+        cid = companies[0]["id"]
+        r = patch(f"/api/companies/{cid}/", {"logo": SimpleUploadedFile("c.png", png, "image/png")}, resp)
+        self.assertEqual(r.status_code, 200, r.content)
+        pid = self.hot_permit(sup, company=cid).json()["id"]
+        d = self.client.get(f"/api/permits/{pid}/", **sup).json()
+        self.assertTrue(d["company_logo"].endswith(".png"))
+        pdf = self.client.get(f"/api/permits/{pid}/pdf/", **sup)
+        self.assertEqual(pdf.status_code, 200)
+        self.assertTrue(pdf.content.startswith(b"%PDF"))
+        r = self.client.patch(f"/api/companies/{cid}/", json.dumps({"remove_logo": True}),
+                              content_type="application/json", **resp)
+        self.assertIsNone(r.json()["logo"])

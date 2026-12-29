@@ -2,6 +2,8 @@ from django.conf import settings
 from django.db import connection, models
 from django.utils import timezone
 
+from .permit_templates import KIND_CHOICES
+
 
 def risk_level(g, p):
     """Niveau = G × P : faible ≤3, moyen 4–6, élevé 8–9, critique ≥12."""
@@ -22,8 +24,25 @@ GAS_LIMITS = {
     "o2": (19.5, 23.5),
     "lie": (None, 10),
     "h2s": (None, 5),
-    "co": (None, 25),
+    "co": (None, 20),
 }
+# Seuils stricts (« < 10 ») ; les autres sont inclusifs (« ≤ 5 », « ≤ 20 », « 19,5 à 23,5 »)
+GAS_STRICT_MAX = {"lie"}
+
+
+def gas_out(key, value):
+    if value in (None, ""):
+        return False
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return False
+    lo, hi = GAS_LIMITS[key]
+    if lo is not None and v < lo:
+        return True
+    if hi is not None:
+        return v >= hi if key in GAS_STRICT_MAX else v > hi
+    return False
 
 
 class Site(models.Model):
@@ -54,8 +73,16 @@ class Zone(models.Model):
         return f"{self.chantier} — {self.name}"
 
 
+def logo_path(instance, filename):
+    ext = filename.rsplit(".", 1)[-1].lower()[:5]
+    kind = "companies" if isinstance(instance, Company) else "header"
+    return f"{connection.schema_name}/logos/{kind}-{instance.pk or 'new'}-{timezone.now():%Y%m%d%H%M%S}.{ext}"
+
+
 class Company(models.Model):
+    """Entreprise intervenante (structure exécutante)."""
     name = models.CharField("Entreprise", max_length=150, unique=True)
+    logo = models.ImageField(upload_to=logo_path, blank=True)
     active = models.BooleanField(default=True)
 
     class Meta:
@@ -80,6 +107,7 @@ class Activity(models.Model):
     # [{danger, risque, g, p, mesures}]
     risk_template = models.JSONField(default=list, blank=True)
     requires_gas = models.BooleanField("Mesure d'atmosphère", default=False)
+    permit_kind = models.CharField("Type de permis", max_length=10, choices=KIND_CHOICES, default="GENERAL")
     # Champs propres : [{key, label, type: text|number|select, options?}]
     extra_fields = models.JSONField(default=list, blank=True)
     active = models.BooleanField(default=True)
@@ -91,6 +119,21 @@ class Activity(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class DocumentSettings(models.Model):
+    """En-tête des permis et analyses de risques de l'entreprise HSE (une seule ligne par schéma)."""
+    company_name = models.CharField("Nom affiché", max_length=150, blank=True)
+    logo = models.ImageField(upload_to=logo_path, blank=True)
+    revision = models.CharField("Révision", max_length=20, default="01")
+    emergency_phone = models.CharField("Numéro d'urgence", max_length=40, blank=True)
+    # {GENERAL: "HSE-PT-01", ..., ANALYSE: "HSE-AR-01"}
+    doc_codes = models.JSONField(default=dict, blank=True)
+
+    @classmethod
+    def load(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
 
 
 COMMON_PPE = [
@@ -134,7 +177,12 @@ class Permit(models.Model):
     materials = models.TextField("Matériels / équipements")
     description = models.TextField("Description des travaux")
     extra_data = models.JSONField(default=dict, blank=True)
-    checks = models.JSONField(default=list, blank=True)  # [{label, answer: OUI|NON|NA}]
+    # Contenu propre au type de permis (types de travail, dangers, EPC, documents, levage, atmosphère…)
+    form_data = models.JSONField(default=dict, blank=True)
+    # Conclusion de l'analyse de risques : {decision, conditions, specific_permits, team: [{name, function}]}
+    analysis = models.JSONField(default=dict, blank=True)
+    # Mesures de prévention [{n, phase, label, answer: REQUIS|FAIT|NA}] (anciens permis : OUI|NON|NA)
+    checks = models.JSONField(default=list, blank=True)
     gas = models.JSONField(default=dict, blank=True)  # {o2, lie, h2s, co}
     ppe = models.JSONField(default=list, blank=True)
     observations = models.TextField(blank=True)
@@ -169,18 +217,23 @@ class Permit(models.Model):
 
     @property
     def failed_checks(self):
-        return [c["label"] for c in self.checks if c.get("answer") == "NON"]
+        """Mesures restées « Requis » (ou « Non » sur les anciens permis) : signalées au responsable."""
+        return [c["label"] for c in self.checks if c.get("answer") in ("NON", "REQUIS")]
+
+    @property
+    def analysis_number(self):
+        return self.number.replace("PT-", "AR-", 1) if self.number else ""
 
     @property
     def gas_alerts(self):
+        """Gaz hors seuil sur la mesure principale ou sur l'une des mesures du registre d'atmosphère."""
+        readings = [self.gas or {}] + list((self.form_data or {}).get("atmosphere") or [])
         alerts = []
-        for key, (lo, hi) in GAS_LIMITS.items():
-            val = self.gas.get(key)
-            if val in (None, ""):
-                continue
-            v = float(val)
-            if (lo is not None and v < lo) or (hi is not None and v >= hi):
-                alerts.append(key)
+        for key in GAS_LIMITS:
+            for reading in readings:
+                if isinstance(reading, dict) and gas_out(key, reading.get(key)):
+                    alerts.append(key)
+                    break
         return alerts
 
 
@@ -191,6 +244,8 @@ class RiskRow(models.Model):
     g = models.PositiveSmallIntegerField()
     p = models.PositiveSmallIntegerField()
     mesures = models.TextField(blank=True)
+    # Nature des mesures : S suppression/substitution, T technique/collective, O organisation, E EPI
+    codes = models.JSONField(default=list, blank=True)
 
     @property
     def level(self):

@@ -122,7 +122,7 @@ def notify_discussion(permit, author, text):
 
 
 @transaction.atomic
-def apply_action(permit, user, action, comment="", reply_to=None):
+def apply_action(permit, user, action, comment="", reply_to=None, closure=None):
     if action not in RULES:
         raise ValidationError({"action": "Action inconnue."})
     roles = user_roles(user, permit) & set(RULES[action])
@@ -143,6 +143,12 @@ def apply_action(permit, user, action, comment="", reply_to=None):
             target = S.VALIDE
     elif action == "resume":
         target = S.TRANSMIS if permit.activity.circuit == "INFORMATION" else S.VALIDE
+
+    if closure and action in ("finish", "close"):
+        # Fin des travaux et clôture : vérifications de la section « Fermeture » du permis
+        permit.form_data = {**(permit.form_data or {}), "closure": {**(permit.form_data or {}).get("closure", {}),
+                                                                    **closure}}
+        permit.save(update_fields=["form_data", "updated_at"])
 
     if target:
         permit.status = target

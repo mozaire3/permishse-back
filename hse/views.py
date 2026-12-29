@@ -1,4 +1,5 @@
 import csv
+import json
 from datetime import timedelta
 
 from django.db.models import Count, Q, Sum
@@ -6,17 +7,20 @@ from django.http import HttpResponse
 from django.utils import timezone
 from django_filters import rest_framework as df
 from rest_framework import mixins, status, viewsets
-from rest_framework.decorators import action, api_view, permission_classes
+from rest_framework.decorators import action, api_view, parser_classes, permission_classes
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from accounts.middleware import touch_last_seen
 from accounts.permissions import CanOversee, IsContributor, IsResponsable, IsResponsableOrReadOnly
 
 from .pdf import build_permit_pdf
-from .models import COMMON_PPE, GAS_LIMITS, Activity, Company, JournalEntry, Notification, Permit, Site, Zone
+from . import permit_templates as tpl
+from .models import COMMON_PPE, GAS_LIMITS, Activity, Company, DocumentSettings, JournalEntry, Notification, Permit, Site, Zone
 from .serializers import (
-    ActionSerializer, ActivitySerializer, CompanySerializer, JournalEntrySerializer,
+    ActionSerializer, ActivitySerializer, CompanySerializer, DocumentSettingsSerializer, JournalEntrySerializer,
     NotificationSerializer, PermitListSerializer, PermitSerializer, SiteSerializer, ZoneSerializer,
 )
 from .services import apply_action, notify, responsables, tenant_users
@@ -48,7 +52,45 @@ class CompanyViewSet(TouchMixin, viewsets.ModelViewSet):
     queryset = Company.objects.all()
     serializer_class = CompanySerializer
     permission_classes = [IsResponsableOrReadOnly]
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
     pagination_class = None
+
+
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAuthenticated])
+@parser_classes([JSONParser, MultiPartParser, FormParser])
+def document_settings(request):
+    """En-tête des documents : logo de l'entreprise HSE, codes, révision, numéro d'urgence."""
+    obj = DocumentSettings.load()
+    if request.method == "PATCH":
+        if not request.user.is_responsable:
+            raise PermissionDenied("Réservé au responsable HSE.")
+        data = {k: request.data.get(k) for k in request.data}
+        # doc_codes arrive en JSON texte dans un envoi multipart
+        if isinstance(data.get("doc_codes"), str):
+            try:
+                data["doc_codes"] = json.loads(data["doc_codes"])
+            except ValueError:
+                raise ValidationError({"doc_codes": "Format invalide."})
+        ser = DocumentSettingsSerializer(obj, data=data, partial=True, context={"request": request})
+        ser.is_valid(raise_exception=True)
+        ser.save()
+        return Response(ser.data)
+    return Response(DocumentSettingsSerializer(obj, context={"request": request}).data)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def permit_templates(request):
+    """Modèles de permis (listes à cocher, mesures) et barème de l'analyse de risques."""
+    return Response({
+        "templates": tpl.public_templates(),
+        "specific_permits": tpl.SPECIFIC_PERMITS,
+        "decisions": [{"value": v, "label": l} for v, l in tpl.DECISIONS],
+        "risk_levels": tpl.RISK_LEVELS,
+        "measure_codes": tpl.MEASURE_CODES,
+        "gas_limits": GAS_LIMITS,
+    })
 
 
 class ActivityViewSet(TouchMixin, viewsets.ModelViewSet):

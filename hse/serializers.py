@@ -6,9 +6,10 @@ from django.db import transaction
 from rest_framework import serializers
 
 from .models import (
-    GAS_LIMITS, Activity, Company, JournalEntry, JournalPhoto, Notification, Permit,
+    GAS_LIMITS, Activity, Company, DocumentSettings, JournalEntry, JournalPhoto, Notification, Permit,
     PermitEvent, PermitPhoto, RiskRow, Site, risk_level, Zone,
 )
+from .permit_templates import DECISIONS, lifting_ratio, template_for
 from .services import initial_status, on_submitted, allowed_actions
 
 MAX_PHOTOS = 8
@@ -55,20 +56,79 @@ class SiteSerializer(serializers.ModelSerializer):
         return [{"id": z.id, "name": z.name, "active": z.active} for z in obj.zones.all()]
 
 
-class CompanySerializer(serializers.ModelSerializer):
+MAX_LOGO = 2 * 1024 * 1024
+
+
+def check_logo(f):
+    if f and f.size > MAX_LOGO:
+        raise serializers.ValidationError("Logo trop lourd (2 Mo au maximum).")
+    return f
+
+
+class LogoMixin(serializers.Serializer):
+    """Logo envoyé en multipart ; remove_logo=true pour le retirer."""
+    remove_logo = serializers.BooleanField(write_only=True, required=False, default=False)
+
+    def validate_logo(self, f):
+        return check_logo(f)
+
+    def update(self, instance, validated_data):
+        remove = validated_data.pop("remove_logo", False)
+        if (remove or validated_data.get("logo")) and instance.logo:
+            instance.logo.delete(save=False)
+        if remove and not validated_data.get("logo"):
+            instance.logo = ""
+        return super().update(instance, validated_data)
+
+    def create(self, validated_data):
+        validated_data.pop("remove_logo", None)
+        return super().create(validated_data)
+
+
+class CompanySerializer(LogoMixin, serializers.ModelSerializer):
+    logo = serializers.ImageField(required=False, allow_null=True)
+
     class Meta:
         model = Company
-        fields = ["id", "name", "active"]
+        fields = ["id", "name", "active", "logo", "remove_logo"]
+
+
+class DocumentSettingsSerializer(LogoMixin, serializers.ModelSerializer):
+    logo = serializers.ImageField(required=False, allow_null=True)
+    organization_name = serializers.SerializerMethodField()
+    display_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DocumentSettings
+        fields = ["company_name", "display_name", "organization_name", "logo", "remove_logo", "revision",
+                  "emergency_phone", "doc_codes"]
+
+    def _org(self):
+        req = self.context.get("request")
+        org = getattr(getattr(req, "user", None), "organization", None)
+        return org.name if org else ""
+
+    def get_organization_name(self, obj):
+        return self._org()
+
+    def get_display_name(self, obj):
+        return obj.company_name or self._org()
+
+    def validate_doc_codes(self, value):
+        if not isinstance(value, dict) or any(not isinstance(v, str) or len(v) > 30 for v in value.values()):
+            raise serializers.ValidationError("Codes invalides.")
+        return value
 
 
 class ActivitySerializer(serializers.ModelSerializer):
     circuit_label = serializers.CharField(source="get_circuit_display", read_only=True)
+    permit_kind_label = serializers.CharField(source="get_permit_kind_display", read_only=True)
 
     class Meta:
         model = Activity
         fields = [
             "id", "name", "icon", "circuit", "circuit_label", "materials", "ppe", "checks",
-            "risk_template", "requires_gas", "extra_fields", "active", "order",
+            "risk_template", "requires_gas", "extra_fields", "active", "order", "permit_kind", "permit_kind_label",
         ]
 
 
@@ -77,12 +137,16 @@ class RiskRowSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = RiskRow
-        fields = ["id", "danger", "risque", "g", "p", "mesures", "level"]
+        fields = ["id", "danger", "risque", "g", "p", "mesures", "codes", "level"]
 
     def validate(self, attrs):
         for k in ("g", "p"):
             if not 1 <= attrs[k] <= 4:
                 raise serializers.ValidationError({k: "Entre 1 et 4."})
+        codes = attrs.get("codes") or []
+        if not isinstance(codes, list) or any(c not in ("S", "T", "O", "E") for c in codes):
+            raise serializers.ValidationError({"codes": "Codes S, T, O ou E."})
+        attrs["codes"] = [c for c in "STOE" if c in codes]
         return attrs
 
 
@@ -115,6 +179,7 @@ class PhotoSerializer(serializers.ModelSerializer):
 class PermitListSerializer(serializers.ModelSerializer):
     activity_name = serializers.CharField(source="activity.name", read_only=True)
     activity_icon = serializers.CharField(source="activity.icon", read_only=True)
+    permit_kind = serializers.CharField(source="activity.permit_kind", read_only=True)
     site_name = serializers.CharField(source="site.name", read_only=True)
     zone_name = serializers.CharField(source="zone.name", default="", read_only=True)
     supervisor_name = serializers.CharField(source="supervisor.display_name", read_only=True)
@@ -125,7 +190,7 @@ class PermitListSerializer(serializers.ModelSerializer):
     class Meta:
         model = Permit
         fields = [
-            "id", "number", "activity", "activity_name", "activity_icon", "site", "site_name", "zone", "zone_name",
+            "id", "number", "activity", "activity_name", "activity_icon", "permit_kind", "site", "site_name", "zone", "zone_name",
             "location", "gps_lat", "gps_lng", "gps_accuracy", "supervisor", "supervisor_name", "company_name", "headcount", "materials",
             "start_at", "end_at", "status", "status_label", "risk_level", "created_at", "alerts",
         ]
@@ -143,10 +208,15 @@ class PermitSerializer(PermitListSerializer):
     failed_checks = serializers.ListField(read_only=True)
     gas_limits = serializers.SerializerMethodField()
     allowed_actions = serializers.SerializerMethodField()
+    company_logo = serializers.SerializerMethodField()
+    analysis_number = serializers.CharField(read_only=True)
+    lifting_ratio = serializers.SerializerMethodField()
+    signatures = serializers.SerializerMethodField()
 
     class Meta(PermitListSerializer.Meta):
         fields = PermitListSerializer.Meta.fields + [
-            "works_manager", "company", "description", "extra_data", "checks", "gas", "ppe",
+            "works_manager", "company", "company_logo", "description", "extra_data", "form_data", "analysis",
+            "analysis_number", "lifting_ratio", "signatures", "checks", "gas", "ppe",
             "observations", "commitment", "client_uuid", "risks", "photos", "events",
             "new_photos", "remove_photos", "failed_checks", "gas_limits", "decided_at", "closed_at",
             "allowed_actions",
@@ -161,6 +231,37 @@ class PermitSerializer(PermitListSerializer):
 
     def get_gas_limits(self, obj):
         return GAS_LIMITS
+
+    def get_company_logo(self, obj):
+        if not obj.company or not obj.company.logo:
+            return None
+        req = self.context.get("request")
+        return req.build_absolute_uri(obj.company.logo.url) if req else obj.company.logo.url
+
+    def get_lifting_ratio(self, obj):
+        return lifting_ratio((obj.form_data or {}).get("lifting") or {})
+
+    def get_signatures(self, obj):
+        return permit_signatures(obj)
+
+    def validate_form_data(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Format invalide.")
+        for key in ("atmosphere", "register", "executants"):
+            rows = value.get(key) or []
+            if not isinstance(rows, list) or len(rows) > 40 or any(not isinstance(r, dict) for r in rows):
+                raise serializers.ValidationError({key: "Format invalide."})
+        return value
+
+    def validate_analysis(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Format invalide.")
+        if value.get("decision") not in (None, "", *dict(DECISIONS)):
+            raise serializers.ValidationError({"decision": "Décision inconnue."})
+        team = value.get("team") or []
+        if not isinstance(team, list) or len(team) > 40:
+            raise serializers.ValidationError({"team": "Format invalide."})
+        return value
 
     def validate(self, attrs):
         start, end = attrs.get("start_at"), attrs.get("end_at")
@@ -177,8 +278,22 @@ class PermitSerializer(PermitListSerializer):
         if "risks" in attrs and not attrs["risks"]:
             raise serializers.ValidationError({"risks": "Au moins un danger est requis."})
         checks = attrs.get("checks") or []
-        if any(c.get("answer") not in ("OUI", "NON", "NA") for c in checks):
-            raise serializers.ValidationError({"checks": "Répondez à chaque contrôle."})
+        if any(c.get("answer") not in ("REQUIS", "FAIT", "NA", "OUI", "NON") for c in checks):
+            raise serializers.ValidationError({"checks": "Répondez à chaque mesure."})
+        activity = attrs.get("activity", getattr(self.instance, "activity", None))
+        tpl = template_for(activity.permit_kind if activity else None)
+        if tpl["max_hours"] and start and end and (end - start).total_seconds() > tpl["max_hours"] * 3600:
+            limit = "7 jours" if tpl["max_hours"] > 48 else f"{tpl['max_hours']} h"
+            raise serializers.ValidationError({"end_at": f"Ce permis est valable {limit} au maximum."})
+        rows = [r for r in (attrs.get("form_data") or {}).get("atmosphere") or []
+                if any(r.get(k) not in (None, "") for k in GAS_LIMITS)]
+        if rows:
+            attrs["gas"] = {k: rows[-1].get(k, "") for k in GAS_LIMITS}
+        risks = attrs.get("risks")
+        decision = (attrs.get("analysis") or {}).get("decision")
+        if risks and decision == "AUTORISE" and any(risk_level(r["g"], r["p"]) == "CRITIQUE" for r in risks):
+            raise serializers.ValidationError(
+                {"analysis": "Un risque grave interdit le démarrage : choisissez « Autorisés sous conditions » ou « Refusés »."})
         nb = len(attrs.get("new_photos") or []) + (self.instance.photos.count() if self.instance else 0)
         if nb > MAX_PHOTOS:
             raise serializers.ValidationError({"new_photos": f"{MAX_PHOTOS} photos au maximum."})
@@ -240,10 +355,50 @@ class PermitSerializer(PermitListSerializer):
         return instance
 
 
+def permit_signatures(permit):
+    """Visas du permis, déduits de l'historique (une modification remet les validations à zéro)."""
+    A = PermitEvent.Action
+
+    def sign(user, at):
+        return {"name": user.display_name if user else "", "role": user.get_role_display() if user else "",
+                "at": at}
+
+    sig = {"demande": sign(permit.supervisor, permit.created_at), "approbation": None, "visa": None,
+           "fin": None, "cloture": None}
+    for e in sorted(permit.events.all(), key=lambda x: x.created_at):
+        role = getattr(e.actor, "role", "")
+        if e.action in (A.MODIFIE, A.RESOUMIS):
+            sig["approbation"] = sig["visa"] = None
+        elif e.action == A.VALIDE_RESP or (e.action == A.VALIDE and role != "CONTROLEUR"):
+            sig["approbation"] = sign(e.actor, e.created_at)
+        elif e.action == A.VALIDE:
+            sig["visa"] = sign(e.actor, e.created_at)
+        elif e.action == A.TERMINE:
+            sig["fin"] = sign(e.actor, e.created_at)
+        elif e.action == A.CLOTURE:
+            sig["cloture"] = sign(e.actor, e.created_at)
+    return sig
+
+
 class ActionSerializer(serializers.Serializer):
     action = serializers.CharField()
     comment = serializers.CharField(required=False, allow_blank=True, default="", max_length=2000)
     reply_to = serializers.IntegerField(required=False, allow_null=True, default=None)
+    # Fin des travaux / clôture : {checks: [...], status: TERMINES|SUSPENDUS|AUTRE, note}
+    closure = serializers.JSONField(required=False, default=None)
+
+    def validate_closure(self, value):
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Format invalide.")
+        if value.get("status") not in (None, "", "TERMINES", "SUSPENDUS", "AUTRE"):
+            raise serializers.ValidationError("Statut inconnu.")
+        clean = {k: value[k] for k in ("checks", "status", "note") if k in value}
+        if not isinstance(clean.get("checks", []), list):
+            raise serializers.ValidationError("Format invalide.")
+        clean["note"] = str(clean.get("note", ""))[:500]
+        return clean
 
 
 class JournalEntrySerializer(serializers.ModelSerializer):
