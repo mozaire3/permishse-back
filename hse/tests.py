@@ -417,3 +417,39 @@ class PermitTemplateTests(PermitWorkflowTests):
         r = self.client.patch(f"/api/companies/{cid}/", json.dumps({"remove_logo": True}),
                               content_type="application/json", **resp)
         self.assertIsNone(r.json()["logo"])
+
+
+class SignatureTests(PermitTemplateTests):
+    """Signatures tracées : formulaire (demande, acceptation, équipe) et circuit (approbation, visa, fin, clôture)."""
+
+    def test_drawn_signatures(self):
+        sup, resp, ctrl = self.login("superviseur"), self.login("responsable"), self.login("controle")
+        sigs = [{"slot": "demande", "name": "Koffi Agbo", "image": PNG},
+                {"slot": "executant-k1", "name": "Ali Bello", "company": "Sotrabe", "image": PNG},
+                {"slot": "team-t1", "name": "Ali Bello", "role": "Soudeur", "image": PNG}]
+        fd = {"executants": [{"key": "k1", "name": "Ali Bello"}], "atmosphere": []}
+        an = {"decision": "AUTORISE", "team": [{"key": "t1", "name": "Ali Bello", "function": "Soudeur"}]}
+        r = self.hot_permit(sup, new_signatures=sigs, form_data=fd, analysis=an)
+        self.assertEqual(r.status_code, 201, r.content)
+        d = r.json()
+        self.assertEqual(set(d["sign_offs"]), {"demande", "executant-k1", "team-t1"})
+        self.assertTrue(d["signatures"]["demande"]["image"].endswith(".png"))
+        pid = d["id"]
+        # Emplacement inconnu ou image invalide refusés
+        bad = self.hot_permit(sup, new_signatures=[{"slot": "visa", "name": "X", "image": PNG}])
+        self.assertEqual(bad.status_code, 400)
+        bad = self.hot_permit(sup, new_signatures=[{"slot": "demande", "name": "X", "image": "data:image/png;base64,AAAA"}])
+        self.assertEqual(bad.status_code, 400)
+        # Approbation puis visa signés
+        self.post(f"/api/permits/{pid}/act/", {"action": "validate", "signature": PNG}, resp)
+        r = self.post(f"/api/permits/{pid}/act/", {"action": "validate", "signature": PNG}, ctrl)
+        d = r.json()
+        self.assertEqual(d["status"], "VALIDE")
+        self.assertTrue(d["signatures"]["approbation"]["image"] and d["signatures"]["visa"]["image"])
+        self.assertEqual(d["sign_offs"]["visa"]["name"], d["signatures"]["visa"]["name"])
+        pdf = self.client.get(f"/api/permits/{pid}/pdf/", **sup)
+        self.assertEqual(pdf.status_code, 200)
+        # Exécutant retiré : sa signature disparaît ; modification : visas annulés
+        r = self.client.patch(f"/api/permits/{pid}/", json.dumps({"form_data": {"executants": [], "atmosphere": []}}),
+                              content_type="application/json", **sup)
+        self.assertEqual(set(r.json()["sign_offs"]), {"demande", "team-t1"})

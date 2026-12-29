@@ -1,13 +1,14 @@
 import base64
+import re
 import uuid
 
 from django.core.files.base import ContentFile
-from django.db import transaction
+from django.db import models, transaction
 from rest_framework import serializers
 
 from .models import (
     GAS_LIMITS, Activity, Company, DocumentSettings, JournalEntry, JournalPhoto, Notification, Permit,
-    PermitEvent, PermitPhoto, RiskRow, Site, risk_level, Zone,
+    PermitEvent, PermitPhoto, PermitSignature, RiskRow, Site, risk_level, Zone,
 )
 from .permit_templates import DECISIONS, lifting_ratio, template_for
 from .services import initial_status, on_submitted, allowed_actions
@@ -25,6 +26,34 @@ def decode_image(data_url):
         return ContentFile(base64.b64decode(b64), name=f"{uuid.uuid4().hex[:12]}.{ext}")
     except Exception as exc:  # noqa: BLE001
         raise serializers.ValidationError("Photo invalide.") from exc
+
+
+MAX_SIGNATURE = 400 * 1024
+FORM_SLOTS = re.compile(r"^(demande|demandeur|executant-[\w-]{1,24}|team-[\w-]{1,24})$")
+
+
+def decode_signature(data_url):
+    """Signature tracée à l'écran : « data:image/png;base64,... »."""
+    if not isinstance(data_url, str) or not data_url.startswith("data:image/png;base64,"):
+        raise serializers.ValidationError("Signature invalide.")
+    raw = base64.b64decode(data_url.split(",", 1)[1] or "", validate=False)
+    if not raw.startswith(b"\x89PNG") or len(raw) > MAX_SIGNATURE:
+        raise serializers.ValidationError("Signature invalide.")
+    return ContentFile(raw, name=f"{uuid.uuid4().hex[:12]}.png")
+
+
+def save_signature(permit, slot, data_url, name, company="", role="", user=None):
+    image = decode_signature(data_url)
+    for old in permit.sign_offs.filter(slot=slot):
+        old.delete()
+    return PermitSignature.objects.create(permit=permit, slot=slot, name=name[:150], company=company[:150],
+                                          role=role[:150], image=image, user=user)
+
+
+def org_display_name(user):
+    s = DocumentSettings.load()
+    org = getattr(user, "organization", None)
+    return s.company_name or (org.name if org else "")
 
 
 class ZoneSerializer(serializers.ModelSerializer):
@@ -212,11 +241,14 @@ class PermitSerializer(PermitListSerializer):
     analysis_number = serializers.CharField(read_only=True)
     lifting_ratio = serializers.SerializerMethodField()
     signatures = serializers.SerializerMethodField()
+    sign_offs = serializers.SerializerMethodField()
+    # [{slot, name, company, role, image: data URL}] : signatures tracées dans le formulaire
+    new_signatures = serializers.ListField(child=serializers.DictField(), write_only=True, required=False)
 
     class Meta(PermitListSerializer.Meta):
         fields = PermitListSerializer.Meta.fields + [
             "works_manager", "company", "company_logo", "description", "extra_data", "form_data", "analysis",
-            "analysis_number", "lifting_ratio", "signatures", "checks", "gas", "ppe",
+            "analysis_number", "lifting_ratio", "signatures", "sign_offs", "new_signatures", "checks", "gas", "ppe",
             "observations", "commitment", "client_uuid", "risks", "photos", "events",
             "new_photos", "remove_photos", "failed_checks", "gas_limits", "decided_at", "closed_at",
             "allowed_actions",
@@ -242,7 +274,22 @@ class PermitSerializer(PermitListSerializer):
         return lifting_ratio((obj.form_data or {}).get("lifting") or {})
 
     def get_signatures(self, obj):
-        return permit_signatures(obj)
+        return permit_signatures(obj, self.context.get("request"))
+
+    def get_sign_offs(self, obj):
+        req = self.context.get("request")
+        return {s.slot: sign_off_data(s, req) for s in obj.sign_offs.all()}
+
+    def validate_new_signatures(self, value):
+        if len(value) > 60:
+            raise serializers.ValidationError("Trop de signatures.")
+        for item in value:
+            if not FORM_SLOTS.match(str(item.get("slot", ""))):
+                raise serializers.ValidationError("Emplacement de signature inconnu.")
+            if not str(item.get("name", "")).strip():
+                raise serializers.ValidationError("Le nom du signataire est obligatoire.")
+            decode_signature(item.get("image"))
+        return value
 
     def validate_form_data(self, value):
         if not isinstance(value, dict):
@@ -299,6 +346,17 @@ class PermitSerializer(PermitListSerializer):
             raise serializers.ValidationError({"new_photos": f"{MAX_PHOTOS} photos au maximum."})
         return attrs
 
+    def _save_signatures(self, permit, items):
+        for item in items or []:
+            save_signature(permit, item["slot"], item["image"], str(item["name"]).strip(),
+                           str(item.get("company", "")), str(item.get("role", "")), self.context["request"].user)
+        # Exécutants / membres retirés : leur signature disparaît avec eux
+        keep = {f"executant-{e.get('key')}" for e in (permit.form_data or {}).get("executants") or []}
+        keep |= {f"team-{m.get('key')}" for m in (permit.analysis or {}).get("team") or []}
+        for so in permit.sign_offs.filter(models.Q(slot__startswith="executant-") | models.Q(slot__startswith="team-")):
+            if so.slot not in keep:
+                so.delete()
+
     def _save_children(self, permit, risks, new_photos, remove_photos):
         if risks is not None:
             permit.risks.all().delete()
@@ -320,10 +378,12 @@ class PermitSerializer(PermitListSerializer):
         risks = validated_data.pop("risks")
         new_photos = validated_data.pop("new_photos", [])
         validated_data.pop("remove_photos", None)
+        new_signatures = validated_data.pop("new_signatures", [])
         permit = Permit(**validated_data, supervisor=self.context["request"].user)
         permit.status = initial_status(permit)
         permit.save()
         self._save_children(permit, risks, new_photos, None)
+        self._save_signatures(permit, new_signatures)
         permit.save()
         on_submitted(permit)
         return permit
@@ -333,6 +393,7 @@ class PermitSerializer(PermitListSerializer):
         risks = validated_data.pop("risks", None)
         new_photos = validated_data.pop("new_photos", [])
         remove_photos = validated_data.pop("remove_photos", [])
+        new_signatures = validated_data.pop("new_signatures", [])
         validated_data.pop("client_uuid", None)
         for k, v in validated_data.items():
             setattr(instance, k, v)
@@ -346,6 +407,10 @@ class PermitSerializer(PermitListSerializer):
             instance.status = S.EN_ATTENTE
         instance.save()
         self._save_children(instance, risks, new_photos, remove_photos)
+        self._save_signatures(instance, new_signatures)
+        # Un permis modifié repart en validation : les visas déjà signés ne valent plus
+        for so in instance.sign_offs.filter(slot__in=("approbation", "visa")):
+            so.delete()
         instance.save()
         if previous == S.A_CORRIGER:
             on_submitted(instance, resubmitted=True)
@@ -355,9 +420,17 @@ class PermitSerializer(PermitListSerializer):
         return instance
 
 
-def permit_signatures(permit):
-    """Visas du permis, déduits de l'historique (une modification remet les validations à zéro)."""
+def sign_off_data(so, request=None):
+    url = so.image.url if so.image else ""
+    return {"slot": so.slot, "name": so.name, "company": so.company, "role": so.role, "signed_at": so.signed_at,
+            "image": request.build_absolute_uri(url) if request and url else url}
+
+
+def permit_signatures(permit, request=None):
+    """Visas du permis, déduits de l'historique (une modification remet les validations à zéro),
+    avec la signature tracée par la personne quand elle existe."""
     A = PermitEvent.Action
+    drawn = {so.slot: so for so in permit.sign_offs.all()}
 
     def sign(user, at):
         return {"name": user.display_name if user else "", "role": user.get_role_display() if user else "",
@@ -377,6 +450,9 @@ def permit_signatures(permit):
             sig["fin"] = sign(e.actor, e.created_at)
         elif e.action == A.CLOTURE:
             sig["cloture"] = sign(e.actor, e.created_at)
+    for slot in ("demande", "approbation", "visa", "fin", "cloture"):
+        if sig[slot] and slot in drawn:
+            sig[slot]["image"] = sign_off_data(drawn[slot], request)["image"]
     return sig
 
 
@@ -386,6 +462,13 @@ class ActionSerializer(serializers.Serializer):
     reply_to = serializers.IntegerField(required=False, allow_null=True, default=None)
     # Fin des travaux / clôture : {checks: [...], status: TERMINES|SUSPENDUS|AUTRE, note}
     closure = serializers.JSONField(required=False, default=None)
+    # Signature tracée à l'écran pour viser l'action (validation, fin des travaux, clôture)
+    signature = serializers.CharField(required=False, allow_blank=True, default="")
+
+    def validate_signature(self, value):
+        if value:
+            decode_signature(value)
+        return value
 
     def validate_closure(self, value):
         if value is None:

@@ -262,6 +262,36 @@ class PermitPhoto(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
 
+def signature_path(instance, filename):
+    return f"{connection.schema_name}/permits/{instance.permit_id}/signatures/{filename}"
+
+
+class PermitSignature(models.Model):
+    """Signature manuscrite (tracée à l'écran) d'une personne sur le permis ou l'analyse de risques.
+
+    slot : demande · demandeur · executant-<clé> · team-<clé> (équipe informée)
+           approbation · visa · fin · cloture (signatures du circuit de validation)
+    """
+    WORKFLOW_SLOTS = ("approbation", "visa", "fin", "cloture")
+
+    permit = models.ForeignKey(Permit, on_delete=models.CASCADE, related_name="sign_offs")
+    slot = models.CharField(max_length=40)
+    name = models.CharField("Nom", max_length=150)
+    company = models.CharField("Société", max_length=150, blank=True)
+    role = models.CharField("Fonction", max_length=150, blank=True)
+    image = models.ImageField(upload_to=signature_path)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
+    signed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["signed_at"]
+        constraints = [models.UniqueConstraint(fields=["permit", "slot"], name="unique_signature_slot")]
+
+    def delete(self, *args, **kwargs):
+        self.image.delete(save=False)
+        return super().delete(*args, **kwargs)
+
+
 class PermitEvent(models.Model):
     """Historique : soumission, décisions, observations, fin de travaux…"""
 

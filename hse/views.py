@@ -2,6 +2,7 @@ import csv
 import json
 from datetime import timedelta
 
+from django.db import transaction
 from django.db.models import Count, Q, Sum
 from django.http import HttpResponse
 from django.utils import timezone
@@ -23,7 +24,12 @@ from .serializers import (
     ActionSerializer, ActivitySerializer, CompanySerializer, DocumentSettingsSerializer, JournalEntrySerializer,
     NotificationSerializer, PermitListSerializer, PermitSerializer, SiteSerializer, ZoneSerializer,
 )
+from .serializers import org_display_name, save_signature
 from .services import apply_action, notify, responsables, tenant_users
+
+
+# Actions visées par une signature tracée : emplacement de la signature
+SIGNED_ACTIONS = {"validate": "approbation", "finish": "fin", "close": "cloture"}
 
 
 class TouchMixin:
@@ -131,7 +137,7 @@ class PermitViewSet(TouchMixin, viewsets.ModelViewSet):
         if not u.can_oversee:
             qs = qs.filter(supervisor=u)
         if self.action == "retrieve":
-            qs = qs.prefetch_related("risks", "photos", "events__actor", "events__reply_to__actor")
+            qs = qs.prefetch_related("risks", "photos", "sign_offs", "events__actor", "events__reply_to__actor")
         return qs
 
     def get_serializer_class(self):
@@ -149,7 +155,17 @@ class PermitViewSet(TouchMixin, viewsets.ModelViewSet):
     def act(self, request, pk=None):
         ser = ActionSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
-        permit = apply_action(self.get_object(), request.user, **ser.validated_data)
+        data = dict(ser.validated_data)
+        signature = data.pop("signature", "")
+        with transaction.atomic():
+            permit = apply_action(self.get_object(), request.user, **data)
+            slot = SIGNED_ACTIONS.get(data["action"])
+            if slot == "approbation" and request.user.role == "CONTROLEUR":
+                slot = "visa"
+            if signature and slot:
+                u = request.user
+                save_signature(permit, slot, signature, u.display_name, org_display_name(u), u.get_role_display(), u)
+        permit = self.get_queryset().get(pk=permit.pk)
         return Response(PermitSerializer(permit, context={"request": request}).data)
 
     @action(detail=True, methods=["get"])

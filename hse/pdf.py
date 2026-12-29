@@ -125,6 +125,12 @@ class Ctx:
         self.company = permit.company
         from .serializers import permit_signatures
         self.sig = permit_signatures(permit)
+        self.drawn = {so.slot: so for so in permit.sign_offs.all()}
+
+    def ink(self, slot, fallback=False):
+        """Signature tracée (image) pour l'emplacement, sinon mention électronique si fallback."""
+        so = self.drawn.get(slot)
+        return so.image if so and so.image else fallback
 
     def code(self, key):
         codes = self.settings.doc_codes or {}
@@ -214,14 +220,25 @@ def fields(pairs, width, cols=2):
     return t
 
 
+def sig_cell(signed, w=30 * mm, h=8 * mm):
+    """Image de la signature tracée, mention « signé électroniquement », ou case vide."""
+    if signed is True:
+        return p("<i>Signé électroniquement</i>", SMALL, raw=True)
+    if signed:
+        img = logo(signed, w, h)
+        if img:
+            return img
+    return p("")
+
+
 def sign_table(rows, width, head=("Rôle", "Nom (en capitales)", "Société", "Signature", "Date & heure")):
-    """Visas : [(rôle, nom, société, signé?, date)]."""
+    """Visas : [(rôle, nom, société, signature (image | True | False), date)]."""
     data = [[p(h, LABEL) for h in head]]
     for role, name, company, signed, at in rows:
-        mark = p("<i>Signé électroniquement</i>", SMALL, raw=True) if signed else p("")
+        mark = sig_cell(signed, width * .17 - 6)
         data.append([p(role, BOLD), p((name or "").upper()), p(company or ""), mark, p(at or "")])
     w = [width * .24, width * .24, width * .18, width * .17, width * .17]
-    t = Table(data, colWidths=w, rowHeights=[None] + [9 * mm] * len(rows))
+    t = Table(data, colWidths=w, rowHeights=[None] + [11 * mm] * len(rows))
     t.setStyle(grid_style([("BACKGROUND", (0, 0), (-1, 0), NAVY_LIGHT)]))
     return t
 
@@ -232,8 +249,8 @@ def visa_block(ctx, width):
     t = Table([
         [p("ORGANISME", LABEL), p("NOM (EN CAPITALES)", LABEL), p("SIGNATURE", LABEL), p("DATE & HEURE", LABEL)],
         [p(org if v else ""), p((v["name"] if v else "").upper()),
-         p("<i>Visa électronique</i>" if v else "", SMALL, raw=True), p(fmt(v["at"]) if v else "")],
-    ], colWidths=[width / 4] * 4, rowHeights=[None, 10 * mm])
+         sig_cell(ctx.ink("visa", True) if v else False, width / 4 - 8, 10 * mm), p(fmt(v["at"]) if v else "")],
+    ], colWidths=[width / 4] * 4, rowHeights=[None, 13 * mm])
     t.setStyle(grid_style([("BACKGROUND", (0, 0), (-1, 0), NAVY_LIGHT)]))
     title = Table([[p("VISA DE LA MISSION DE CONTRÔLE", BAR)]], colWidths=[width])
     title.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), NAVY)]))
@@ -351,7 +368,7 @@ def build_permit(ctx, story):
     # Demande
     section("Demande", "Demandeur du permis")
     d = ctx.sig["demande"]
-    story.append(sign_table([("Demandé par", d["name"], ctx.org_name, True, fmt(d["at"]))], W))
+    story.append(sign_table([("Demandé par", d["name"], ctx.org_name, ctx.ink("demande", True), fmt(d["at"]))], W))
 
     # Mesures de prévention
     items = measures_for(ctx.kind, pm.activity.checks)
@@ -398,7 +415,8 @@ def build_permit(ctx, story):
                     styles.append(("BACKGROUND", (ci, ri), (ci, ri), colors.HexColor("#fecaca")))
             row += [p(r.get("name", "")), p("")]
             data.append(row)
-        t = Table(data, colWidths=[W * .17] + [W * .11] * 4 + [W * .19, W * .2])
+        t = Table(data, colWidths=[W * .17] + [W * .11] * 4 + [W * .19, W * .2],
+                  rowHeights=[None] + [7 * mm] * (len(data) - 1))
         t.setStyle(grid_style(styles))
         story.append(t)
 
@@ -408,7 +426,8 @@ def build_permit(ctx, story):
         data = [[p(h, LABEL) for h in ("NOM DE L'INTERVENANT", "ENTRÉE", "SORTIE", "NOM DU SURVEILLANT", "SIGNATURE")]]
         data += [[p(r.get("name", "")), p(r.get("entry", "")), p(r.get("exit", "")), p(r.get("watcher", "")), p("")]
                  for r in reg]
-        t = Table(data, colWidths=[W * .28, W * .14, W * .14, W * .26, W * .18])
+        t = Table(data, colWidths=[W * .28, W * .14, W * .14, W * .26, W * .18],
+                  rowHeights=[None] + [7 * mm] * (len(data) - 1))
         t.setStyle(grid_style([("BACKGROUND", (0, 0), (-1, 0), NAVY_LIGHT)]))
         story.append(t)
 
@@ -416,19 +435,26 @@ def build_permit(ctx, story):
     section("Approbation", "Cases grisées réservées à l'approbateur")
     a = ctx.sig["approbation"]
     story.append(sign_table([
-        ("Superviseur HSE (avant l'activité)", pm.supervisor.display_name, ctx.org_name, True, fmt(pm.created_at)),
-        ("Responsable HSE / approbateur", a["name"] if a else "", ctx.org_name if a else "", bool(a),
-         fmt(a["at"]) if a else ""),
+        ("Superviseur HSE (avant l'activité)", pm.supervisor.display_name, ctx.org_name, ctx.ink("demande", True),
+         fmt(pm.created_at)),
+        ("Responsable HSE / approbateur", a["name"] if a else "", ctx.org_name if a else "",
+         ctx.ink("approbation", True) if a else False, fmt(a["at"]) if a else ""),
     ], W))
 
     # Acceptation
     section("Déclaration d'acceptation", "J'ai pris connaissance du permis et des mesures")
     company = pm.company.name if pm.company else ""
-    rows = [("Demandeur / chef de chantier", pm.works_manager, company, False, "")]
+    def signed_at(slot):
+        so = ctx.drawn.get(slot)
+        return fmt(so.signed_at) if so else ""
+
+    rows = [("Demandeur / chef de chantier", pm.works_manager, company, ctx.ink("demandeur"), signed_at("demandeur"))]
     execs = [e for e in fd.get("executants") or [] if isinstance(e, dict) and e.get("name")]
     for i in range(max(len(execs), 4 if ctx.kind != GENERAL else 0)):
         e = execs[i] if i < len(execs) else {}
-        rows.append((f"Exécutant {i + 1}", e.get("name", ""), e.get("company", company if e else ""), False, ""))
+        slot = f"executant-{e.get('key')}"
+        rows.append((f"Exécutant {i + 1}", e.get("name", ""), e.get("company", company if e else ""),
+                     ctx.ink(slot) if e else False, signed_at(slot) if e else ""))
     story.append(sign_table(rows, W))
 
     # Fermeture
@@ -445,10 +471,10 @@ def build_permit(ctx, story):
         story.append(Spacer(1, 2))
     f, c = ctx.sig["fin"], ctx.sig["cloture"]
     story.append(sign_table([
-        ("Fin confirmée par (superviseur)", f["name"] if f else "", ctx.org_name if f else "", bool(f),
-         fmt(f["at"]) if f else ""),
-        ("Permis clôturé par (responsable HSE)", c["name"] if c else "", ctx.org_name if c else "", bool(c),
-         fmt(c["at"]) if c else ""),
+        ("Fin confirmée par (superviseur)", f["name"] if f else "", ctx.org_name if f else "",
+         ctx.ink("fin", True) if f else False, fmt(f["at"]) if f else ""),
+        ("Permis clôturé par (responsable HSE)", c["name"] if c else "", ctx.org_name if c else "",
+         ctx.ink("cloture", True) if c else False, fmt(c["at"]) if c else ""),
     ], W))
 
     story += [Spacer(1, 4), fields([("Observations", pm.observations)], W, cols=1), Spacer(1, 4), visa_block(ctx, W)]
@@ -537,11 +563,14 @@ def build_analysis(ctx, story):
         team.append({})
     half = len(team) // 2
     data = [[p(h, LABEL) for h in ("NOM", "FONCTION", "SIGNATURE") * 2]]
+    def member_sig(m):
+        return sig_cell(ctx.ink(f"team-{m.get('key')}") if m.get("name") else False, W * .13 - 6, 8 * mm)
+
     for i in range(half):
         a, b = team[i], team[half + i]
-        data.append([p(a.get("name", "")), p(a.get("function", "")), p(""),
-                     p(b.get("name", "")), p(b.get("function", "")), p("")])
-    t = Table(data, colWidths=[W * .2, W * .17, W * .13] * 2, rowHeights=[None] + [7 * mm] * half)
+        data.append([p(a.get("name", "")), p(a.get("function", "")), member_sig(a),
+                     p(b.get("name", "")), p(b.get("function", "")), member_sig(b)])
+    t = Table(data, colWidths=[W * .2, W * .17, W * .13] * 2, rowHeights=[None] + [10 * mm] * half)
     t.setStyle(grid_style([("BACKGROUND", (0, 0), (-1, 0), NAVY_LIGHT)]))
     story += [Spacer(1, 4), KeepTogether([
         bar(5, "Équipe informée", "Émargement avant le démarrage", W), Spacer(1, 2),
